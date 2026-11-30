@@ -33,6 +33,7 @@ export const models: Record<"background" | "depth", Model> = {
 export const members: Record<string, { crop: Crop }> = {
   iva: { crop: { left: 0, top: 0, width: 1, height: 1 } },
   petya: { crop: { left: 0, top: .18, width: 1, height: .55 } },
+  stefan: { crop: { left: .14, top: .08, width: .78, height: .6 } },
   poli: { crop: { left: .2, top: .08, width: .8, height: .5 } },
 };
 
