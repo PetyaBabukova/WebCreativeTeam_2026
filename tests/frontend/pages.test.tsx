@@ -942,7 +942,7 @@ describe("public pages", () => {
     // jsdom has no matchMedia or font loading API; the About page queries both on mount (the team section also listens for changes).
     if (page === "about") {
       Object.defineProperty(window, "matchMedia", { configurable: true, value: () => ({ matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }) });
-      if (!document.fonts) Object.defineProperty(document, "fonts", { configurable: true, value: { ready: Promise.resolve(), load: () => Promise.resolve([]) } });
+      if (!document.fonts) Object.defineProperty(document, "fonts", { configurable: true, value: { ready: Promise.resolve(), load: () => Promise.resolve([]), check: () => true, addEventListener: () => {}, removeEventListener: () => {} } });
     }
     render(<Page />);
     const homeSeo = locale === "bg" ? {

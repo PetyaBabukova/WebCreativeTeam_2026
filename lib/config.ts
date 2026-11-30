@@ -45,7 +45,7 @@ export const appConfig = {
   },
   brandLogoPath: "/logo_2026_DARK_HORIZONTAL.svg",
   // One deadline for the early boot script and the About client: past it the hero is shown statically.
-  aboutIntro: { deadlineMilliseconds: 6000, counterMinimumMilliseconds: 2000 },
+  aboutIntro: { deadlineMilliseconds: 6000, counterMinimumMilliseconds: 1200 },
   // Prepared team portraits (scripts/about-team-assets.mjs): <id>-color.webp, <id>-depth.webp, <id>-portrait.webp.
   // eyeLine: eye height as a share of each prepared portrait from the top (measured on the -color images); the team
   // scene aligns every portrait on the reference. A member without an entry is taken to be at the reference.

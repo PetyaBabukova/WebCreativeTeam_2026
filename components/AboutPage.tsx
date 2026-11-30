@@ -1,7 +1,7 @@
 "use client";
 
 import { useLayoutEffect, useRef, type CSSProperties, type ReactNode } from "react";
-import { IBM_Plex_Mono, Sofia_Sans_Extra_Condensed } from "next/font/google";
+import { IBM_Plex_Mono, Inter } from "next/font/google";
 import { appConfig, parseCookieChoice } from "@/lib/config";
 import type { AboutScene } from "./AboutScene";
 import AboutTeam, { type TeamCopy } from "./AboutTeam";
@@ -9,8 +9,12 @@ import "./AboutPage.css";
 
 // The counter font is scoped to About and not preloaded on the other routes that share SitePage.
 const counterFont = IBM_Plex_Mono({ weight: "400", subsets: ["latin"], display: "swap", preload: false, variable: "--font-about-counter" });
-// The narrow cut of the site font lets the one-line wordmark stand much taller at the same width.
-const logoFont = Sofia_Sans_Extra_Condensed({ weight: "1000", subsets: ["latin"], display: "swap", preload: false, variable: "--font-about-logo" });
+// The preloader number and the wordmark (owner's choice, 30 Nov 2026): heavy Inter, whose 1 has no base.
+// Each wordmark letter is its own inline-block (for the exit animation), which turns off the font's kerning;
+// the pairs that look loose in the uppercase wordmark get it back by hand (em of the letter size).
+const logoKerning: Record<string, number> = { AT: -.07 };
+const kernBefore = (word: string, position: number) => position > 0 ? logoKerning[word.slice(position - 1, position + 1).toUpperCase()] : undefined;
+const displayFont = Inter({ weight: "900", subsets: ["latin"], display: "swap", preload: false, variable: "--font-about-display" });
 
 type AboutCopy = {
   title: string; titlePrefix: string; titleBrand: string; introLabel: string; scrollCue: string; loading: string; loaded: string;
@@ -40,10 +44,11 @@ const strip = { inset: .06, scrollPerWidth: 1.1, pairLag: .15, leadSpeed: 1.15, 
 // A slow font never holds the scene back: past this wait the wordmark falls back and the cloud keeps dots only.
 const fontWaitMilliseconds = 1500;
 const settleWithin = (promises: Promise<unknown>[]) => Promise.race([Promise.allSettled(promises), new Promise((resolve) => setTimeout(resolve, fontWaitMilliseconds))]);
-const introTiming = { counterTick: 160, finishMilliseconds: 400, wipeMilliseconds: 900, minStep: 6, maxStep: 20 };
+// The counter climbs 1 to 100 by at most maxStep a frame (one or two at 60 Hz, every number at 120 Hz);
+// at 100 it holds in green before the wipe.
+const introTiming = { finishMilliseconds: 400, doneHoldMilliseconds: 300, wipeMilliseconds: 900, maxStep: 2 };
 const clamp = (value: number) => Math.max(0, Math.min(1, value));
 const smooth = (value: number) => { const step = clamp(value); return step * step * (3 - 2 * step); };
-const digits = (value: number) => String(Math.round(value)).padStart(3, "0").split("").map(Number);
 
 // Splits text into word spans with real spaces between them. Each word carries its reading-order share (--w),
 // from which CSS derives the word-by-word surfacing; the text stays one readable, searchable run.
@@ -113,7 +118,8 @@ export default function AboutPage({ copy }: { copy: AboutCopy }) {
     const stripStage = content?.querySelector<HTMLElement>(".about-strip__stage");
     const team = content?.querySelector<HTMLElement>(".about-team");
     if (!hero || !canvas || !logo || !preloader || !status || !content || !background || !scene || !pauseButton || !title || !root || !header || !footer || !stage || !stripStage || !team) return;
-    const counterStrips = Array.from(preloader.querySelectorAll<HTMLElement>(".about-counter__strip"));
+    const counter = preloader.querySelector<HTMLElement>(".about-counter");
+    if (!counter) return;
     const letters = Array.from(logo.querySelectorAll<HTMLElement>(".about-hero__letter"));
     const blocks = Array.from(content.querySelectorAll<HTMLElement>(".about-strip__item"));
     const messages = Array.from(content.querySelectorAll<HTMLElement>(".about-message"));
@@ -129,10 +135,12 @@ export default function AboutPage({ copy }: { copy: AboutCopy }) {
     let phase: IntroPhase | null = null;
     let preparing = false;
     let ready = false;
-    let shown = 0;
+    let shown = 1;
     let real = 0;
     let counterStarted = 0;
-    let counterTimer = 0;
+    let counterRaf = 0;
+    let doneTimer = 0;
+    let finishing = false;
     let deadlineTimer = 0;
     let wipeTimer = 0;
     let particles: AboutScene | null = null;
@@ -298,8 +306,10 @@ export default function AboutPage({ copy }: { copy: AboutCopy }) {
     }
 
     function renderCounter(value: number) {
-      digits(value).forEach((digit, index) => counterStrips[index]?.style.setProperty("--digit", String(digit)));
-      preloader!.style.setProperty("--about-progress", String(clamp(value / 100)));
+      const number = Math.min(100, Math.max(1, Math.round(value)));
+      if (counter!.textContent !== String(number)) counter!.textContent = String(number);
+      counter!.toggleAttribute("data-done", number >= 100);
+      preloader!.style.setProperty("--about-progress", String(number / 100));
     }
 
     function drawScene() {
@@ -403,6 +413,9 @@ export default function AboutPage({ copy }: { copy: AboutCopy }) {
     resizeBackground();
     relayout();
     void document.fonts.ready.then(() => { if (alive) relayout(); });
+    // Inter is not preloaded and may arrive after fonts.ready: refit the wordmark whenever a font finishes loading.
+    const onFontsLoaded = () => { if (alive) relayout(); };
+    document.fonts.addEventListener("loadingdone", onFontsLoaded);
     // The keyboard pause stays available for the particles even without the 2D background.
     pauseButton.hidden = false;
     updatePauseControl();
@@ -423,7 +436,8 @@ export default function AboutPage({ copy }: { copy: AboutCopy }) {
     for (const type of ["keydown", "touchstart", "pointerdown"]) window.addEventListener(type, onDirectInput, { passive: true });
 
     function stopIntroTimers() {
-      clearInterval(counterTimer);
+      cancelAnimationFrame(counterRaf);
+      clearTimeout(doneTimer);
       clearTimeout(deadlineTimer);
       clearTimeout(wipeTimer);
     }
@@ -447,17 +461,27 @@ export default function AboutPage({ copy }: { copy: AboutCopy }) {
     }
 
     // At the shared deadline the counter finishes quickly; a ready scene still gets its reveal.
+    // Runs once: a failure arriving during the finish or the green hold does not restart it.
     function finishCounterThenStatic() {
+      if (finishing) return;
+      finishing = true;
       stopIntroTimers();
       const from = shown;
       const begin = performance.now();
       const step = () => {
         if (!alive || phase !== "preloading") return;
         const t = clamp((performance.now() - begin) / introTiming.finishMilliseconds);
-        renderCounter(from + (100 - from) * t);
-        if (t < 1) requestAnimationFrame(step); else if (ready && particles) reveal(); else settleStatic();
+        shown = from + (100 - from) * t;
+        renderCounter(shown);
+        if (t < 1) counterRaf = requestAnimationFrame(step); else holdDone(() => ready && particles ? reveal() : settleStatic());
       };
-      requestAnimationFrame(step);
+      counterRaf = requestAnimationFrame(step);
+    }
+
+    // The green 100 stays in view for a moment before the preloader leaves.
+    function holdDone(then: () => void) {
+      clearTimeout(deadlineTimer);
+      doneTimer = window.setTimeout(() => { if (alive && phase === "preloading") then(); }, introTiming.doneHoldMilliseconds);
     }
 
     function reveal() {
@@ -472,30 +496,29 @@ export default function AboutPage({ copy }: { copy: AboutCopy }) {
       }, introTiming.wipeMilliseconds);
     }
 
-    // The counter never runs faster than the minimum duration and never ahead of real preparation.
-    function tickCounter() {
+    // Counts up by one or two a frame; never faster than the minimum duration and never ahead of real
+    // preparation (it waits on the current number). Only the deadline path takes bigger steps.
+    function tickCounter(now: number) {
       if (!alive || phase !== "preloading") return;
-      const timeShare = (performance.now() - counterStarted) / appConfig.aboutIntro.counterMinimumMilliseconds;
-      const target = Math.min(real, clamp(timeShare)) * 100;
-      if (target > shown) {
-        shown = Math.min(target, shown + introTiming.minStep + Math.random() * (introTiming.maxStep - introTiming.minStep));
-        if (target >= 100 && shown > 94) shown = 100;
-        renderCounter(shown);
-      }
-      if (shown >= 100 && ready) reveal();
+      const timeShare = (now - counterStarted) / appConfig.aboutIntro.counterMinimumMilliseconds;
+      const allowed = Math.min(real, clamp(timeShare)) * 100;
+      const next = Math.min(100, shown + introTiming.maxStep, Math.floor(allowed + 1e-6));
+      if (next > shown) { shown = next; renderCounter(shown); }
+      if (shown >= 100 && ready) { holdDone(reveal); return; }
+      counterRaf = requestAnimationFrame(tickCounter);
     }
 
     async function prepare(deadline: number) {
       try {
         // A missing font must not block the scene: the wordmark falls back and the cloud keeps its dots.
-        await settleWithin([document.fonts.load(`1000 1em ${getComputedStyle(logo!).fontFamily}`), document.fonts.ready]);
+        await settleWithin([document.fonts.load(`900 1em ${getComputedStyle(logo!).fontFamily}`), document.fonts.ready]);
         if (!alive || phase !== "preloading") return;
         real = .3;
         const { createAboutScene, resolveGlyphFonts } = await import("./AboutScene");
         if (!alive || phase !== "preloading") return;
         real = .5;
         const letterFont = getComputedStyle(document.body).fontFamily;
-        const symbolFont = getComputedStyle(preloader!.querySelector(".about-counter")!).fontFamily;
+        const symbolFont = getComputedStyle(hero!).getPropertyValue("--font-about-counter").trim() || "monospace";
         const glyphFonts = await resolveGlyphFonts(letterFont, symbolFont, fontWaitMilliseconds);
         if (!alive || phase !== "preloading") return;
         real = .7;
@@ -522,11 +545,13 @@ export default function AboutPage({ copy }: { copy: AboutCopy }) {
       preparing = true;
       setPhase("preloading");
       status!.textContent = copy.loading;
-      shown = 0;
+      shown = 1;
+      finishing = false;
       real = .1;
-      renderCounter(0);
+      renderCounter(shown);
       counterStarted = performance.now();
-      counterTimer = window.setInterval(tickCounter, introTiming.counterTick);
+      cancelAnimationFrame(counterRaf);
+      counterRaf = requestAnimationFrame(tickCounter);
       deadlineTimer = window.setTimeout(finishCounterThenStatic, Math.max(0, deadline - performance.now()));
       void prepare(deadline);
     }
@@ -663,6 +688,7 @@ export default function AboutPage({ copy }: { copy: AboutCopy }) {
       clearTimeout(scrollIdleTimer);
       observer.disconnect();
       window.removeEventListener("resize", onResize);
+      document.fonts.removeEventListener("loadingdone", onFontsLoaded);
       window.removeEventListener("pageshow", onPageShow);
       window.removeEventListener("hashchange", onHashChange);
       for (const type of ["wheel", "touchstart", "pointerdown", "keydown"]) window.removeEventListener(type, onFragmentInput);
@@ -684,23 +710,19 @@ export default function AboutPage({ copy }: { copy: AboutCopy }) {
   return <>
     <div className="about-scene" ref={sceneRef} aria-hidden="true"><canvas ref={backgroundRef} /></div>
     <canvas className="about-particles" ref={canvasRef} aria-hidden="true" />
-    <section className={`about-hero ${counterFont.variable} ${logoFont.variable}`} ref={heroRef} aria-label={copy.introLabel}>
+    <section className={`about-hero ${counterFont.variable} ${displayFont.variable}`} ref={heroRef} aria-label={copy.introLabel}>
       <div className="about-hero__stage">
         <div className="container about-hero__logo-row">
           {/* A decorative duplicate of the brand in the h1; hidden so letters are never read one by one. */}
           <p className="about-hero__logo" ref={logoRef} aria-hidden="true">
-            {words.map((word, index) => <span className={`about-hero__word about-hero__word--${index + 1}`} key={word}>{[...word].map((letter, position) => <span className="about-hero__letter" key={position}>{letter}</span>)}</span>)}
+            {words.map((word, index) => <span className={`about-hero__word about-hero__word--${index + 1}`} key={word}>{[...word].map((letter, position) => { const kern = kernBefore(word, position); return <span className="about-hero__letter" key={position} style={kern ? { marginInlineStart: `${kern}em` } : undefined}>{letter}</span>; })}</span>)}
           </p>
         </div>
         <a id="about-scroll-link" className="about-hero__cue" href="#about-title">{copy.scrollCue}</a>
       </div>
       <div className="about-preloader" ref={preloaderRef} aria-hidden="true">
         <div className="about-preloader__bar"><span /></div>
-        <div className="about-counter">
-          {[2, 10, 10].map((size, column) => <span className="about-counter__digit" key={column}>
-            <span className="about-counter__strip">{Array.from({ length: size }, (_, digit) => <span key={digit}>{digit}</span>)}</span>
-          </span>)}
-        </div>
+        <div className="about-counter">1</div>
         <svg className="about-preloader__wipe" width="100%" height="100%">
           <defs><mask id="about-wipe-mask"><rect width="100%" height="100%" fill="#fff" /><path className="about-preloader__letter" d="M0 0H22L31 62 43 0H57L69 62 78 0H100L82 100H61L50 46 39 100H18Z" fill="#000" /></mask></defs>
           <rect width="100%" height="100%" fill="#000" mask="url(#about-wipe-mask)" />

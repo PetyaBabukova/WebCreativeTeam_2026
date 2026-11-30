@@ -26,26 +26,63 @@ async function recordPhases(page: Page) {
   return () => page.evaluate(() => (window as Window & { __aboutPhases?: [string, number][] }).__aboutPhases ?? []);
 }
 
+// Records every number the preloader counter shows, with its time and colour, from the first script on the page.
+async function recordCounter(page: Page) {
+  await page.addInitScript(() => {
+    const values: [string, number, string][] = [];
+    Object.assign(window, { __aboutCounter: values });
+    new MutationObserver(() => {
+      const counter = document.querySelector(".about-counter");
+      const text = counter?.textContent ?? "";
+      if (counter && text && values.at(-1)?.[0] !== text) values.push([text, performance.now(), getComputedStyle(counter).color]);
+    }).observe(document, { subtree: true, childList: true, characterData: true });
+  });
+  return () => page.evaluate(() => (window as Window & { __aboutCounter?: [string, number, string][] }).__aboutCounter ?? []);
+}
+
 test("the preloader counts in the lower left, wipes with a W and reveals the particle hero", async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   const phases = await recordPhases(page);
+  const counted = await recordCounter(page);
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(about);
   await expect(root(page)).toHaveAttribute("data-about-intro", "preloading");
   const counter = await page.locator(".about-counter").evaluate((node) => {
     const box = node.getBoundingClientRect();
-    return { left: box.left, bottom: box.bottom, font: getComputedStyle(node).fontFamily };
+    const style = getComputedStyle(node);
+    return { left: box.left, bottom: box.bottom, font: style.fontFamily, weight: style.fontWeight, color: style.color };
   });
   expect(counter.left).toBeLessThanOrEqual(1);
   expect(counter.bottom).toBeGreaterThan(900);
-  expect(counter.font).toMatch(/IBM Plex Mono/i);
+  // Heavy Inter (its 1 has no base) in the WEB orange of the logo while counting.
+  expect(counter.font).toMatch(/Inter/i);
+  expect(counter.weight).toBe("900");
+  expect(counter.color).toBe("rgb(239, 127, 26)");
   const bar = await page.locator(".about-preloader__bar").boundingBox();
   expect(Math.abs(bar!.x + bar!.width / 2 - 720)).toBeLessThanOrEqual(2);
   await expect(root(page)).toHaveAttribute("data-about-intro", "live", { timeout: liveTimeout });
   const recorded = await phases();
   expect(recorded.map(([phase]) => phase)).toEqual(["preloading", "wipe", "live"]);
   expect(recorded[1][1] - recorded[0][1]).toBeGreaterThanOrEqual(appConfig.aboutIntro.counterMinimumMilliseconds - 100);
+  // From 1 to 100 in steady steps of one or two (the normal path, without the deadline), and the green 100
+  // stays in view for a moment before the wipe.
+  const numbers = await counted();
+  const values = numbers.map(([text]) => Number(text));
+  expect([values[0], values.at(-1)]).toEqual([1, 100]);
+  for (let index = 1; index < values.length; index++) expect([1, 2], `after ${values[index - 1]}`).toContain(values[index] - values[index - 1]);
+  expect(recorded[1][1] - numbers.at(-1)![1]).toBeGreaterThanOrEqual(250);
+  // The count itself takes at least the minimum duration, without the green hold.
+  expect(numbers.at(-1)![1] - recorded[0][1]).toBeGreaterThanOrEqual(appConfig.aboutIntro.counterMinimumMilliseconds - 100);
+  // Orange up to 99, green the moment 100 is shown.
+  expect(new Set(numbers.slice(0, -1).map(([, , color]) => color))).toEqual(new Set(["rgb(239, 127, 26)"]));
+  expect(numbers.at(-1)![2]).toBe("rgb(116, 151, 40)");
+  const done = await page.locator(".about-counter").evaluate((node) => ({ done: node.hasAttribute("data-done"), color: getComputedStyle(node).color }));
+  expect(done).toEqual({ done: true, color: "rgb(116, 151, 40)" });
+  // Inter itself is loaded (not only named), so the 1 without a base is what is painted.
+  expect(await page.locator(".about-counter").evaluate((node) => document.fonts.check(`900 100px ${getComputedStyle(node).fontFamily}`, "1"))).toBe(true);
+  const interFaces = await page.evaluate(() => [...document.fonts].filter((face) => face.family === "Inter" && face.status === "loaded").length);
+  expect(interFaces).toBeGreaterThan(0);
   await expect(page.locator(".about-preloader")).toBeHidden();
   await expect(page.locator(".about-particles")).toHaveCSS("opacity", "1");
   await expect(page.locator(".about-hero__cue")).toHaveText("Плъзнете и разгледайте");
@@ -59,15 +96,22 @@ test("the wordmark is one tall bold uppercase line in the logo colors that fills
   await page.evaluate(() => scrollTo(0, 0));
   const logo = page.locator(".about-hero__logo");
   await expect(logo).toHaveAttribute("aria-hidden", "true");
-  await expect(logo).toHaveCSS("font-family", /Sofia Sans Extra Condensed/);
+  await expect(logo).toHaveCSS("font-family", /Inter/);
   const words = await logo.locator(".about-hero__word").evaluateAll((nodes) => nodes.map((node) => {
     const style = getComputedStyle(node);
     return { text: node.textContent, transform: style.textTransform, weight: style.fontWeight, color: style.color, top: node.getBoundingClientRect().top };
   }));
   expect(words.map((word) => word.text)).toEqual(["Web", "Creative", "Team"]);
-  expect(words.every((word) => word.transform === "uppercase" && word.weight === "1000")).toBe(true);
+  expect(words.every((word) => word.transform === "uppercase" && word.weight === "900")).toBe(true);
   expect(words.map((word) => word.color)).toEqual(["rgb(239, 127, 26)", "rgb(254, 254, 254)", "rgb(116, 151, 40)"]);
   expect(new Set(words.map((word) => Math.round(word.top))).size).toBe(1);
+  // The letters are separate boxes (no font kerning): the A–T pair in CREATIVE is drawn together by hand.
+  const pair = await logo.locator(".about-hero__word--2 .about-hero__letter").evaluateAll((nodes) => {
+    const index = nodes.findIndex((node, position) => position > 0 && nodes[position - 1].textContent!.toUpperCase() === "A" && node.textContent!.toUpperCase() === "T");
+    return { found: index > 0, gap: index > 0 ? nodes[index].getBoundingClientRect().left - nodes[index - 1].getBoundingClientRect().right : 0 };
+  });
+  expect(pair.found).toBe(true);
+  expect(pair.gap).toBeLessThan(0);
   await expect.poll(() => logo.evaluate((node) => {
     const used = Array.from(node.children).reduce((sum, child) => sum + child.getBoundingClientRect().width, 0);
     return used / node.clientWidth;
@@ -110,6 +154,15 @@ test("without JavaScript the preloader stays hidden and the static hero links to
   await page.goto(about);
   await expect(page.locator(".about-preloader")).toBeHidden();
   await expect(page.locator(".about-hero__logo")).toBeVisible();
+  // Without the fitting script the wide Inter wordmark still fits inside its container on one line.
+  await page.evaluate(() => document.fonts.ready);
+  const fit = await page.locator(".about-hero__logo").evaluate((node) => {
+    const box = node.getBoundingClientRect();
+    const words = Array.from(node.children).map((child) => child.getBoundingClientRect());
+    return { right: Math.max(...words.map((word) => word.right)), limit: box.right, lines: new Set(words.map((word) => Math.round(word.top))).size };
+  });
+  expect(fit.right).toBeLessThanOrEqual(fit.limit + 1);
+  expect(fit.lines).toBe(1);
   await page.locator(".about-hero__cue").click();
   await expect(page).toHaveURL(/#about-title$/);
   await expect(page.locator("#about-title")).toBeInViewport();

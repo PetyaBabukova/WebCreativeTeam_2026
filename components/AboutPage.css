@@ -18,7 +18,7 @@
 .site-page--about[data-about-scene-gone] .about-particles { opacity: 0; }
 /* The logo row sits above the bottom controls (pause on the left, cue on the right). */
 .about-hero__logo-row { position: absolute; right: 0; bottom: calc(max(2rem, env(safe-area-inset-bottom)) + 4rem); left: 0; pointer-events: none; }
-.about-hero__logo { --about-logo-size: 11vw; margin: 0; font-family: var(--font-about-logo), var(--font-sofia-sans), sans-serif; font-size: var(--about-logo-size); font-weight: 1000; transform: scaleY(var(--about-logo-stretch, 1)); transform-origin: bottom; line-height: .8; letter-spacing: -.02em; text-transform: uppercase; white-space: nowrap; }
+.about-hero__logo { --about-logo-size: 7.6vw; margin: 0; font-family: var(--font-about-display), var(--font-sofia-sans), sans-serif; font-size: var(--about-logo-size); font-weight: 900; transform: scaleY(var(--about-logo-stretch, 1)); transform-origin: bottom; line-height: .8; letter-spacing: -.02em; text-transform: uppercase; white-space: nowrap; }
 /* Each letter falls back around its bottom edge like a domino, with a slight alternating twist. */
 .about-hero__letter { display: inline-block; opacity: clamp(0, calc((1 - var(--about-letter, 0)) * 3), 1); transform: perspective(12em) translateY(calc(var(--about-letter, 0) * 30%)) rotateX(calc(var(--about-letter, 0) * -95deg)) rotateZ(calc(var(--about-letter, 0) * var(--about-letter-twist, 8deg))); transform-origin: 50% 100%; }
 .about-hero__letter:nth-child(even) { --about-letter-twist: -8deg; }
@@ -35,10 +35,10 @@ html[data-about-boot] .about-preloader, .site-page--about:is([data-about-intro="
 .site-page--about[data-about-intro="wipe"] .about-preloader { background: transparent; }
 .about-preloader__bar { position: absolute; top: 50%; left: 50%; width: 13rem; height: 2.6rem; background: #333; transform: translate(-50%, -50%); }
 .about-preloader__bar span { display: block; height: 100%; background: #fff; transform: scaleX(var(--about-progress, 0)); transform-origin: left; transition: transform .3s var(--ease-out); }
-.about-counter { position: absolute; bottom: -.14em; left: 0; display: flex; font-family: var(--font-about-counter), monospace; font-size: clamp(5.5rem, 12vw, 13rem); line-height: 1; letter-spacing: -.06em; }
-.about-counter__digit { display: block; height: 1em; overflow: hidden; }
-.about-counter__strip { display: flex; flex-direction: column; transform: translateY(calc(var(--digit, 0) * -1em)); transition: transform .45s cubic-bezier(.65, 0, .35, 1); }
-.about-counter__strip > span { display: block; height: 1em; }
+/* Counts 1 to 100 in the logo colours: WEB orange while counting, TEAM green at once at 100. Left aligned with room
+   for three digits, so 1 → 10 → 100 never moves the start. Inter: its 1 has no base. */
+.about-counter { position: absolute; bottom: -.07em; left: 0; min-width: 3ch; color: var(--brand-logo-web); font-family: var(--font-about-display), sans-serif; font-size: clamp(5.5rem, 12vw, 13rem); font-weight: 900; line-height: 1; letter-spacing: -.03em; }
+.about-counter[data-done] { color: var(--brand-logo-team); }
 .site-page--about[data-about-intro="wipe"] :is(.about-preloader__bar, .about-counter) { opacity: 0; transition: opacity .2s; }
 .about-preloader__wipe { position: absolute; inset: 0; display: block; opacity: 0; }
 .site-page--about[data-about-intro="wipe"] .about-preloader__wipe { opacity: 1; }
