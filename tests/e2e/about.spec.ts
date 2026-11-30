@@ -1346,3 +1346,115 @@ test("turning a phone to a very short landscape returns the team to cards, and b
   await page.locator(".about-team").scrollIntoViewIfNeeded();
   await expect(team(page)).toHaveAttribute("data-about-team", "live");
 });
+
+test.describe("auto-advance of the team", () => {
+  const wait = appConfig.aboutTeam.autoAdvanceMilliseconds;
+  const live = (page: Page) => page.locator(".about-team [aria-live]");
+  // Lands on the pinned stage at a member, with focus on the body (a direct link focuses the section itself).
+  async function standAt(page: Page, position: number) {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(teamUrl());
+    await expect(team(page)).toHaveAttribute("data-about-team", "live");
+    await scrollTeam(page, position);
+    await expect.poll(() => scrollPosition(page)).toBe(position);
+  }
+
+  test("with no input the next member comes after the set time, silently, and the last one leads back to the first", async ({ page }) => {
+    test.slow();
+    const copy = teamCopy("bg");
+    const last = copy.members.length - 1;
+    await standAt(page, 0);
+    // The direct link focuses the section itself: that does not hold the countdown.
+    await expect(team(page)).toBeFocused();
+    const before = await live(page).textContent();
+    // A key press restarts the countdown, so the wait is measured from a known moment.
+    await page.keyboard.press("Shift");
+    const started = Date.now();
+    await expect(activeName(page)).toHaveText(copy.members[1].name, { timeout: wait + 4000 });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(wait - 300);
+    await expect.poll(() => scrollPosition(page), { timeout: 3000 }).toBe(1);
+    // Silent for screen readers: the live region did not change.
+    await page.waitForTimeout(600);
+    await expect(live(page)).toHaveText(before ?? "");
+    // In a loop: past the last member the first comes again.
+    await scrollTeam(page, last);
+    await expect(activeName(page)).toHaveText(copy.members[last].name);
+    await expect(activeName(page)).toHaveText(copy.members[0].name, { timeout: wait + 4000 });
+    await expect.poll(() => scrollPosition(page)).toBe(0);
+    // A change by the visitor is still announced.
+    await page.locator(".about-team__next").click();
+    await expect(live(page)).toContainText(copy.members[1].name);
+  });
+
+  test("input resets the countdown and takes over an automatic scroll at once", async ({ playwright }) => {
+    test.slow();
+    // Headless Chromium scrolls "smoothly" in one jump; the takeover of an automatic scroll needs a real smooth scroll.
+    const browser = await playwright.chromium.launch({ args: ["--enable-smooth-scrolling"] });
+    const context = await browser.newContext({ baseURL: test.info().project.use.baseURL, storageState: test.info().project.use.storageState });
+    const page = await context.newPage();
+    const copy = teamCopy("bg");
+    await standAt(page, 0);
+    // A key press after most of the wait starts the countdown again.
+    await page.waitForTimeout(wait - 1500);
+    await page.keyboard.press("Shift");
+    await page.waitForTimeout(2500);
+    await expect(activeName(page)).toHaveText(copy.members[0].name);
+    // The automatic scroll starts; a key press at its first frame stops it where it is (the smooth scroll is too
+    // short to answer from the test runner, so the page presses the key itself).
+    await page.evaluate(() => {
+      const start = scrollY;
+      const onScroll = () => {
+        if (scrollY === start) return;
+        removeEventListener("scroll", onScroll);
+        dispatchEvent(new KeyboardEvent("keydown", { key: "Shift" }));
+      };
+      addEventListener("scroll", onScroll);
+    });
+    await expect.poll(() => exactPosition(page), { timeout: wait + 2000 }).toBeGreaterThan(0);
+    await page.waitForTimeout(800);
+    const stopped = await exactPosition(page);
+    await page.waitForTimeout(800);
+    expect(await exactPosition(page)).toBe(stopped);
+    expect(stopped).toBeLessThan(.5);
+    // A hold that begins during an automatic scroll stops it too: focus moves to the Next button at its first frame.
+    await scrollTeam(page, 0);
+    await page.evaluate(() => {
+      const start = scrollY;
+      const onScroll = () => {
+        if (scrollY === start) return;
+        removeEventListener("scroll", onScroll);
+        document.querySelector<HTMLElement>(".about-team__next")!.focus();
+      };
+      addEventListener("scroll", onScroll);
+    });
+    await expect.poll(() => exactPosition(page), { timeout: wait + 2000 }).toBeGreaterThan(0);
+    await page.waitForTimeout(800);
+    const held = await exactPosition(page);
+    await page.waitForTimeout(800);
+    expect(await exactPosition(page)).toBe(held);
+    expect(held).toBeLessThan(.5);
+    await browser.close();
+  });
+
+  test("focus on a control in the section holds the auto-advance, and there is no stop button", async ({ page }) => {
+    test.slow();
+    const copy = teamCopy("bg");
+    await standAt(page, 0);
+    await expect(page.locator(".about-team__auto")).toHaveCount(0);
+    await page.locator(".about-team__next").focus();
+    await page.waitForTimeout(wait + 1500);
+    await expect(activeName(page)).toHaveText(copy.members[0].name);
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await expect(activeName(page)).toHaveText(copy.members[1].name, { timeout: wait + 4000 });
+  });
+
+  test("with reduced motion the members change too, with an instant jump", async ({ page }) => {
+    test.slow();
+    // Windows with animation effects off reports reduced motion: the owner wants the auto-advance there as well.
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const copy = teamCopy("bg");
+    await standAt(page, 0);
+    await expect(activeName(page)).toHaveText(copy.members[1].name, { timeout: wait + 4000 });
+    await expect.poll(() => scrollPosition(page)).toBe(1);
+  });
+});

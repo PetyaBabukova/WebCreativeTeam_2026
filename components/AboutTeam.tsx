@@ -37,6 +37,10 @@ const memberReach = .45;
 const announceDelayMilliseconds = 400;
 // A button or key target older than this no longer counts as the base for the next press.
 const pendingMilliseconds = 1500;
+// The scroll counts as finished after this long without a scroll event (for the auto-advance countdown).
+const scrollRestMilliseconds = 150;
+const reducedMotion = "(prefers-reduced-motion: reduce)";
+const focusableControl = "button, a, [tabindex]:not([tabindex=\"-1\"])";
 
 // Scroll position within the section as 0..1 (start of the first member to the last member).
 export function teamProgress(scrollTop: number, sectionTop: number, sectionHeight: number, viewportHeight: number) {
@@ -263,8 +267,81 @@ export default function AboutTeam({ copy }: { copy: TeamCopy }) {
     return () => { image.removeEventListener("load", place); resized.disconnect(); };
   }, [fallbacks, index]);
 
+  // Auto-advance (stage 6): with the stage pinned, the scene live and no input for the set time, the next member
+  // comes the way the button brings it, silently for screen readers, in a loop. Any input resets the countdown and
+  // stops an automatic scroll at once; the page-wide pause, a hidden tab and focus on a control in the section hold
+  // it. With reduced motion it runs too, as the soft cross-fade and an instant jump (owner, 30 Nov 2026). No stop button.
+  useEffect(() => {
+    const section = sectionRef.current;
+    const root = section?.closest<HTMLElement>(".site-page--about");
+    if (!live || total < 2 || !section || !root) return;
+    let timer = 0;
+    let restTimer = 0;
+    let autoScrolling = false;
+    const pinned = () => { const box = section.getBoundingClientRect(); return box.top <= 1 && box.bottom >= innerHeight - 1; };
+    const held = () => {
+      const focused = document.activeElement;
+      return document.hidden || root.hasAttribute("data-about-paused") || (!!focused && focused !== section && section.contains(focused) && focused.matches(focusableControl));
+    };
+    // Stops an automatic scroll where it is. A scroll to the very same offset is a no-op that leaves a smooth
+    // scroll running; a 1px step aborts it.
+    const abort = () => {
+      if (!autoScrolling) return;
+      autoScrolling = false;
+      pendingRef.current = null;
+      const top = scrollY;
+      scrollTo({ top: top + 1, behavior: "instant" });
+      scrollTo({ top, behavior: "instant" });
+    };
+    // A hold that begins (pause, hidden tab, focus on a control) also stops an automatic scroll under way.
+    const arm = () => {
+      window.clearTimeout(timer);
+      if (held()) { abort(); return; }
+      if (pinned()) timer = window.setTimeout(advance, appConfig.aboutTeam.autoAdvanceMilliseconds);
+    };
+    function advance() {
+      if (!pinned() || held()) return;
+      autoScrolling = true;
+      go(1, false);
+      // A jump (the loop back to the first member) may not fire a scroll event in every browser.
+      onScroll();
+    }
+    function onScroll() {
+      window.clearTimeout(timer);
+      window.clearTimeout(restTimer);
+      restTimer = window.setTimeout(() => { autoScrolling = false; arm(); }, scrollRestMilliseconds);
+    }
+    // Captured, so a key or press that starts its own scroll (arrows, the button) is not cancelled afterwards.
+    const onInput = () => { abort(); arm(); };
+    const inputs = ["wheel", "touchstart", "keydown", "pointerdown"];
+    for (const type of inputs) addEventListener(type, onInput, { capture: true, passive: true });
+    addEventListener("scroll", onScroll, { passive: true });
+    addEventListener("resize", arm);
+    document.addEventListener("visibilitychange", arm);
+    section.addEventListener("focusin", arm);
+    section.addEventListener("focusout", arm);
+    const pauseObserver = new MutationObserver(arm);
+    pauseObserver.observe(root, { attributes: true, attributeFilter: ["data-about-paused"] });
+    arm();
+    return () => {
+      // The scene leaving ends the effect: an automatic scroll under way stops too.
+      abort();
+      window.clearTimeout(timer);
+      window.clearTimeout(restTimer);
+      for (const type of inputs) removeEventListener(type, onInput, { capture: true });
+      removeEventListener("scroll", onScroll);
+      removeEventListener("resize", arm);
+      document.removeEventListener("visibilitychange", arm);
+      section.removeEventListener("focusin", arm);
+      section.removeEventListener("focusout", arm);
+      pauseObserver.disconnect();
+    };
+    // go reads refs only; the copy is fixed for a page view.
+  }, [live, total]);
+
   // Scrolls to the next or previous member. Past either end it jumps at once, without running through everyone.
-  function go(step: 1 | -1) {
+  // An automatic change is not announced: the target is pending, so reaching it stays silent too.
+  function go(step: 1 | -1, announce = true) {
     const section = sectionRef.current;
     if (!section) return;
     const pending = pendingRef.current;
@@ -272,9 +349,9 @@ export default function AboutTeam({ copy }: { copy: TeamCopy }) {
     const target = (from + step + total) % total;
     const box = section.getBoundingClientRect();
     const top = box.top + scrollY + (total > 1 ? target / (total - 1) * (box.height - innerHeight) : 0);
-    const jump = target !== from + step || matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const jump = target !== from + step || matchMedia(reducedMotion).matches;
     pendingRef.current = target === indexRef.current ? null : { index: target, at: performance.now() };
-    setAnnouncement(describe(target));
+    if (announce) setAnnouncement(describe(target));
     scrollTo({ top, behavior: jump ? "instant" : "smooth" });
   }
 

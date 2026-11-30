@@ -49,7 +49,8 @@ export const appConfig = {
   // Prepared team portraits (scripts/about-team-assets.mjs): <id>-color.webp, <id>-depth.webp, <id>-portrait.webp.
   // eyeLine: eye height as a share of each prepared portrait from the top (measured on the -color images); the team
   // scene aligns every portrait on the reference. A member without an entry is taken to be at the reference.
-  aboutTeam: { assetPath: "/images/about/team", eyeLine: { reference: .34, members: { petya: .51, stefan: .37, poli: .25 } as Record<string, number> } },
+  // autoAdvanceMilliseconds: with the team stage pinned and no input this long, the next member comes (owner, 30 Nov 2026).
+  aboutTeam: { assetPath: "/images/about/team", autoAdvanceMilliseconds: 6000, eyeLine: { reference: .34, members: { petya: .51, stefan: .37, poli: .25 } as Record<string, number> } },
   socialProfiles: {
     linkedin: "https://www.linkedin.com/company/webcreativeteam",
     facebook: "https://www.facebook.com/webcreativeteam",
