@@ -38,19 +38,26 @@ export async function startServer(options: {
   let stopNewsletter = () => {};
   let stopBlogStorage = () => {};
   let stopBlogCleanup = () => {};
+  let startupStage = "next-prepare";
   const handler = app.getRequestHandler();
   const server = createServer(createApp(async (req, res) => { await handler(req, res); }, () => ready));
   try {
     await app.prepare();
+    startupStage = "auth-outbox";
     stopOutbox = startOutboxWorker();
+    startupStage = "newsletter-worker";
     stopNewsletter = startNewsletterWorker();
+    startupStage = "blog-storage";
     stopBlogStorage = startBlogStorageMonitor();
+    startupStage = "blog-cleanup";
     stopBlogCleanup = startBlogImageCleanupWorker();
+    startupStage = "http-listen";
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(options.port, appConfig.listenHost, () => { server.off("error", reject); ready = true; resolve(); });
     });
   } catch (error) {
+    console.error(`Server startup stage failed: ${startupStage}`);
     stopOutbox();
     stopNewsletter();
     stopBlogStorage();
