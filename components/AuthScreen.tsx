@@ -4,6 +4,7 @@ import Image from "next/image";
 import Link from "next/link";
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { appConfig, type Locale } from "@/lib/config";
+import { loginUrl } from "@/lib/routing";
 import "./AuthScreen.css";
 
 export type AuthView = "login" | "forgot" | "invite" | "reset" | "email" | "home" | "profile" | "administrators" | "articles";
@@ -132,14 +133,14 @@ export default function AuthScreen({ locale: initialLocale, view, base, returnTo
     const status = await api("/status");
     if (generation !== authRefreshGenerationRef.current) return "superseded";
     if (!status.response.ok) return "unavailable";
-    if (status.data.authenticated === false) { window.location.replace(`${base}/login`); return "invalid"; }
+    if (status.data.authenticated === false) { window.location.replace(loginUrl(locale)); return "invalid"; }
     if (status.data.authenticated !== true) return "unavailable";
     try {
       const csrf = await api("/csrf");
       if (generation === authRefreshGenerationRef.current && csrf.response.ok && typeof csrf.data.csrf === "string") csrfRef.current = csrf.data.csrf;
     } catch { /* A transient CSRF failure does not invalidate a verified page. */ }
     return generation === authRefreshGenerationRef.current ? "valid" : "superseded";
-  }, [base]);
+  }, [locale]);
 
   const loadPrivate = useCallback(async () => {
     if (reauthActiveRef.current || view !== "administrators" && view !== "profile") return;
@@ -320,7 +321,7 @@ export default function AuthScreen({ locale: initialLocale, view, base, returnTo
     try {
       await sensitiveRequest(path, body, () => {
         setNotice(t.done);
-        if (path === "/sessions/revoke-all" || path === "/sessions/revoke" && body.id === "current" || path === "/administrators/disable" && body.id === user?.id) { authChannelRef.current?.postMessage("logout"); window.location.replace(`${base}/login`); }
+        if (path === "/sessions/revoke-all" || path === "/sessions/revoke" && body.id === "current" || path === "/administrators/disable" && body.id === user?.id) { authChannelRef.current?.postMessage("logout"); window.location.replace(loginUrl(locale)); }
       });
     } catch { setNotice(t.unavailable); }
     finally { setBusy(false); }
@@ -330,11 +331,11 @@ export default function AuthScreen({ locale: initialLocale, view, base, returnTo
     try {
       const status = await api("/status");
       if (!status.response.ok) { setNotice(t.unavailable); return; }
-      if (!status.data.authenticated) { window.location.replace(`${base}/login`); return; }
+      if (!status.data.authenticated) { window.location.replace(loginUrl(locale)); return; }
       const result = await api("/logout", {}, status.data.logoutCsrf);
       if (!result.response.ok) { setNotice(messageFor(result.response.status)); return; }
       authChannelRef.current?.postMessage("logout");
-      window.location.replace(`${base}/login`);
+      window.location.replace(loginUrl(locale));
     } catch { setNotice(t.unavailable); }
   }
 
@@ -347,8 +348,8 @@ export default function AuthScreen({ locale: initialLocale, view, base, returnTo
         <p ref={successNoticeRef} className="form-message form-message--success" role="status" tabIndex={-1} hidden={notice?.kind !== "success"}>{notice?.kind === "success" ? notice.message : ""}</p>
         <p ref={errorNoticeRef} className="form-message" role="alert" tabIndex={-1} hidden={notice?.kind !== "error"}>{notice?.kind === "error" ? notice.message : ""}</p>
         {view === "login" && <form className="form-stack" onSubmit={(event) => void submit(event, "/login", {}, () => window.location.assign(returnTo))}><Field label={t.email} name="email" type="email" autoComplete="username" /><Field label={t.password} name="password" type="password" autoComplete="current-password" /><button className="button button--orange" disabled={busy}>{busy ? t.loading : t.signIn}</button><Link href={`${base}/forgot`}>{t.forgot}</Link></form>}
-        {view === "forgot" && <form className="form-stack" onSubmit={(event) => void submit(event, "/forgot", {}, () => setNotice(t.checkEmail))}><Field label={t.email} name="email" type="email" autoComplete="email" /><button className="button button--orange" disabled={busy}>{busy ? t.loading : t.send}</button><Link href={`${base}/login`}>{t.loginAgain}</Link></form>}
-        {(view === "invite" || view === "reset" || view === "email") && (tokenValid === null ? <p>{t.loading}</p> : tokenValid === false ? <p role="alert">{tokenFeedback}</p> : <form className="form-stack" onSubmit={(event) => void submit(event, view === "email" ? "/email/confirm" : view === "reset" ? "/reset" : tokenKind === "reactivation" ? "/reactivate/accept" : "/invite/accept", { token }, () => { setToken(""); setTokenValid(false); window.location.assign(`${base}/login`); })}>{view === "invite" && tokenKind !== "reactivation" && <Field label={t.username} name="username" autoComplete="nickname" />}{view !== "email" && <><Field label={t.newPassword} name="password" type="password" autoComplete="new-password" /><Field label={t.confirmPassword} name="confirmPassword" type="password" autoComplete="new-password" /><p className="form-hint">{t.minPassword}</p></>}<button className="button button--orange" disabled={busy}>{busy ? t.loading : view === "invite" ? t.accept : t.save}</button></form>)}
+        {view === "forgot" && <form className="form-stack" onSubmit={(event) => void submit(event, "/forgot", {}, () => setNotice(t.checkEmail))}><Field label={t.email} name="email" type="email" autoComplete="email" /><button className="button button--orange" disabled={busy}>{busy ? t.loading : t.send}</button><Link href={loginUrl(locale)}>{t.loginAgain}</Link></form>}
+        {(view === "invite" || view === "reset" || view === "email") && (tokenValid === null ? <p>{t.loading}</p> : tokenValid === false ? <p role="alert">{tokenFeedback}</p> : <form className="form-stack" onSubmit={(event) => void submit(event, view === "email" ? "/email/confirm" : view === "reset" ? "/reset" : tokenKind === "reactivation" ? "/reactivate/accept" : "/invite/accept", { token }, () => { setToken(""); setTokenValid(false); window.location.assign(loginUrl(locale)); })}>{view === "invite" && tokenKind !== "reactivation" && <Field label={t.username} name="username" autoComplete="nickname" />}{view !== "email" && <><Field label={t.newPassword} name="password" type="password" autoComplete="new-password" /><Field label={t.confirmPassword} name="confirmPassword" type="password" autoComplete="new-password" /><p className="form-hint">{t.minPassword}</p></>}<button className="button button--orange" disabled={busy}>{busy ? t.loading : view === "invite" ? t.accept : t.save}</button></form>)}
         {view === "home" && <nav className="auth-links"><Link className="button button--outline" href={`${base}/profile`}>{t.profile}</Link><Link className="button button--outline" href={`${base}/administrators`}>{t.administrators}</Link><Link className="button button--outline" href={`${base}/articles`}>{locale === "bg" ? "Статии" : "Articles"}</Link></nav>}
         {view === "profile" && user && <div className="auth-sections">
           <section><h2>{t.changeName}</h2><form className="form-stack" onSubmit={(event) => void submit(event, "/username")}><Field label={t.username} name="username" defaultValue={user.username} /><button className="button button--orange" disabled={busy}>{t.save}</button></form></section>

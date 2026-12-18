@@ -91,6 +91,7 @@ export const appConfig = {
     health: "/healthz",
     api: "/api",
     admin: "/admin",
+    users: "/users",
     authApi: "/api/auth",
     contactApi: "/api/contact",
     newsletterApi: "/api/newsletter",

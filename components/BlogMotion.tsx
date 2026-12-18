@@ -7,7 +7,7 @@ import { headlineReveal } from "./HeroOrb";
 import { useCookieChoice } from "./CookieConsent";
 import ServiceTypewriter from "./ServiceTypewriter";
 import { appConfig, type Locale } from "@/lib/config";
-import { adminUrl, blogAdminEditUrl, pageUrl } from "@/lib/routing";
+import { blogAdminEditUrl, loginUrl, pageUrl } from "@/lib/routing";
 
 export function BlogDetailAdminActions({ locale, id, version }: { locale: Locale; id: string; version: number }) {
   const [busy, setBusy] = useState(false);
@@ -38,7 +38,7 @@ export function BlogDetailAdminActions({ locale, id, version }: { locale: Locale
   return <div className="blog-detail__admin" role="group" aria-label={bg ? "Управление на статията" : "Article management"}>
     <Link className="button button--outline" href={editUrl}>{bg ? "Редактирай" : "Edit"}</Link>
     <button type="button" className="button button--outline" disabled={busy} onClick={() => void remove()}>{busy ? (bg ? "Изтриване…" : "Deleting…") : (bg ? "Изтрий" : "Delete")}</button>
-    {failure && <p role="alert" className="blog-detail__admin-error">{failure === "session" ? (bg ? "Сесията е изтекла." : "Your session has expired.") : failure === "conflict" ? (bg ? "Статията е променена или изтрита. Презаредете страницата." : "The article changed or was deleted. Reload the page.") : (bg ? "Изтриването не успя. Опитайте отново." : "Delete failed. Try again.")} {failure === "session" && <Link href={`${adminUrl(locale)}/login?returnTo=${encodeURIComponent(editUrl)}`}>{bg ? "Вход" : "Sign in"}</Link>}{failure === "conflict" && <button type="button" onClick={() => window.location.reload()}>{bg ? "Презареди" : "Reload"}</button>}</p>}
+    {failure && <p role="alert" className="blog-detail__admin-error">{failure === "session" ? (bg ? "Сесията е изтекла." : "Your session has expired.") : failure === "conflict" ? (bg ? "Статията е променена или изтрита. Презаредете страницата." : "The article changed or was deleted. Reload the page.") : (bg ? "Изтриването не успя. Опитайте отново." : "Delete failed. Try again.")} {failure === "session" && <Link href={`${loginUrl(locale)}?returnTo=${encodeURIComponent(editUrl)}`}>{bg ? "Вход" : "Sign in"}</Link>}{failure === "conflict" && <button type="button" onClick={() => window.location.reload()}>{bg ? "Презареди" : "Reload"}</button>}</p>}
   </div>;
 }
 

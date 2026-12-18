@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { appConfig, type Locale } from "@/lib/config";
+import { adminUrl, loginUrl } from "@/lib/routing";
 
 type Status = { username: string; logoutCsrf: string } | null;
 type AuthContext = { status: Status; logout: () => Promise<void>; error: string };
@@ -53,7 +54,7 @@ export function HeaderAuthProvider({ children, locale }: { children: ReactNode; 
       setStatus(null);
       try { const channel = new BroadcastChannel("wct-admin"); channel.postMessage("logout"); channel.close(); } catch { /* unsupported browser */ }
       document.querySelector<HTMLElement>(".site-header__brand")?.focus();
-      if (window.location.pathname.startsWith(appConfig.paths.admin)) window.location.replace(`${appConfig.paths.admin}/login`);
+      if (window.location.pathname.startsWith(appConfig.paths.admin)) window.location.replace(loginUrl(locale));
     } catch { setError(locale === "bg" ? "Изходът не бе потвърден. Сесията може да е активна." : "Log out was not confirmed. Your session may still be active."); }
   }, [status, locale]);
 
@@ -64,7 +65,7 @@ export function HeaderAuthStatus({ locale, mobile = false }: { locale: Locale; m
   const state = useContext(Context);
   if (!state?.status) return null;
   const name = state.status.username;
-  const base = locale === "en" ? `${appConfig.paths.admin}/en` : appConfig.paths.admin;
+  const base = adminUrl(locale);
   return <div className={mobile ? "site-auth site-auth--mobile" : "site-auth site-auth--desktop"}>
     <Link href={`${base}/profile`} title={name}>{locale === "bg" ? "Здравей" : "Hello"}, <span className="site-auth__name">{name}</span></Link>
     <span aria-hidden="true">|</span>

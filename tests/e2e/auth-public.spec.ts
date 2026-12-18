@@ -1,19 +1,23 @@
 import { expect, test } from "@playwright/test";
 
 test("anonymous visitors see a compact sign-in form and cannot open private pages", async ({ page }) => {
-  await page.goto("/admin/login");
+  const response = await page.goto("/users/login");
+  expect(response?.headers()["x-robots-tag"]).toContain("noindex");
+  expect(response?.headers()["referrer-policy"]).toBe("no-referrer");
+  expect(response?.headers()["cache-control"]).toContain("no-store");
   await expect(page.getByRole("heading", { name: "Вход" })).toBeVisible();
   await expect(page.getByLabel("Имейл")).toBeVisible();
   await expect(page.getByLabel("Парола", { exact: true })).toBeVisible();
   await expect(page.getByRole("link", { name: "Забравена парола?" })).toBeVisible();
   await page.goto("/admin/profile");
-  await expect(page).toHaveURL(/\/admin\/login\?returnTo=/);
+  await expect(page).toHaveURL(/\/users\/login\?returnTo=%2Fadmin%2Fprofile$/);
   await expect(page.getByRole("heading", { name: "Вход" })).toBeVisible();
 });
 
 test("English sign-in keeps labels and mobile layout readable", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto("/admin/en/login");
+  await page.goto("/admin/en/login?returnTo=%2Fadmin%2Fen%2Fprofile");
+  await expect(page).toHaveURL(/\/users\/en\/login\?returnTo=%2Fadmin%2Fen%2Fprofile$/);
   await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
   await expect(page.getByLabel("Email")).toBeVisible();
   await expect(page.getByLabel("Password", { exact: true })).toBeVisible();
@@ -78,6 +82,7 @@ test("sign-in page does not report script policy violations", async ({ page }) =
   const violations: string[] = [];
   page.on("console", (message) => { if (message.text().includes("Content Security Policy") && message.text().includes("script-src")) violations.push(message.text()); });
   await page.goto("/admin/login");
+  await expect(page).toHaveURL(/\/users\/login$/);
   await expect(page.getByRole("heading", { name: "Вход" })).toBeVisible();
   expect(violations).toEqual([]);
 });

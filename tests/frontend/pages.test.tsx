@@ -1172,6 +1172,8 @@ describe("public pages", () => {
     expect(canonicalRedirects).toEqual([
       { source: "/bg/about", destination: "/about/bg", permanent: true },
       { source: "/en/about", destination: "/about/en", permanent: true },
+      { source: "/admin/login", destination: "/users/login", permanent: true },
+      { source: "/admin/en/login", destination: "/users/en/login", permanent: true },
     ]);
   });
   it("builds equivalent language URLs for pages and services", () => {
