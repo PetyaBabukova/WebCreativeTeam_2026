@@ -93,7 +93,8 @@
   .faq__question-text { font-size: clamp(1.18rem, 4vw, 1.5rem); }
   .faq__answer-shell { --faq-answer-gap: 1.05rem; }
   .faq__answer { font-size: 1rem; }
-  .faq__related { flex-direction: column; align-items: center; }
+  .faq__related { flex-flow: column nowrap; align-items: stretch; width: max-content; max-width: 100%; }
+  .faq__related-button > span { min-width: 0; overflow-wrap: anywhere; text-align: center; }
 }
 
 @media (width <= 30rem) {

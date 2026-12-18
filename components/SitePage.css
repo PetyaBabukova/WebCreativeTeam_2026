@@ -6,7 +6,15 @@
 .site-page--blog:has(> .blog-detail)::before { content: none; }
 .site-page--blog > :is(main, footer) { position: relative; z-index: 1; }
 @media (width <= 47.5rem) {
-  .site-page--blog::before { background: linear-gradient(0deg, #00181070, transparent 45%), linear-gradient(180deg, #00181026, #00181040 50%, #00181026), url("../assets/faq/background-mobile.webp") center / cover no-repeat; }
+  .site-page--blog::before {
+    position: absolute;
+    bottom: auto;
+    height: min(100vw, 25rem);
+    background:
+      linear-gradient(180deg, transparent min(45vw, 17rem), var(--color-deep)),
+      linear-gradient(180deg, #00181026 var(--site-header-compact-height), #00181099 8rem, #001810bf 11rem),
+      url("../assets/faq/background-mobile.webp") center top / 100% auto no-repeat;
+  }
 }
 .site-header { position: fixed; z-index: 20; top: 0; right: 0; left: 0; isolation: isolate; color: var(--color-white); }
 .site-header[data-compact] { box-shadow: 0 .5rem 1.25rem #00110d40; }
@@ -271,6 +279,7 @@ html:has(.privacy-modal[open]) { overflow: hidden; scrollbar-gutter: stable; }
   .service-detail__background img { object-position: 24% center; }
   .service-detail__hero-inner { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; row-gap: 1.5rem; }
   .service-detail__hero-copy, .service-detail__hero-art, .service-detail__hero-description { grid-column: 1; grid-row: auto; align-self: auto; }
+  .service-detail__hero-copy > .section-eyebrow--rule::before { content: none; }
   .service-detail__title { margin-bottom: 0; font-size: clamp(2.4rem, 12vw, 4.5rem); }
   .service-detail__title > .service-detail__title-accent { font-size: 1em; }
   .service-detail__hero-description { max-width: 38ch; }

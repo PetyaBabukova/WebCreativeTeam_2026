@@ -61,14 +61,20 @@ describe("public blog layout", () => {
     expect(detail).toContain('src="/api/blog/images/hero.webp"');
     expect(detail).toContain('alt="Основно изображение"');
   });
-  it("shows a category on its own language detail without falling back to Bulgarian on English", () => {
+  it("shows the localized category once above the title and keeps the date below the article", () => {
     const article = sampleArticle(3);
     article.locales.bg.category = "Брандинг";
     article.locales.en = { ...article.locales.bg, title: "Example", category: undefined };
     const bg = document.createElement("div"); bg.innerHTML = renderToStaticMarkup(<BlogDetail locale="bg" article={article} />);
     const en = document.createElement("div"); en.innerHTML = renderToStaticMarkup(<BlogDetail locale="en" article={article} />);
-    expect(bg.querySelector(".blog-article__category")?.textContent).toBe("Брандинг");
+    expect(bg.querySelectorAll(".blog-article__category")).toHaveLength(1);
+    expect(bg.querySelector(".blog-article__header > h1")?.previousElementSibling?.textContent).toBe("Брандинг");
+    expect(bg.querySelector(".blog-article__meta > time:only-child")?.getAttribute("datetime")).toBe(article.publishedAt.toISOString());
+    expect(en.querySelector(".blog-article__header > .section-eyebrow--rule")).toBeNull();
     expect(en.querySelector(".blog-article__category")).toBeNull();
+    article.locales.en.category = "  UI/UX  ";
+    en.innerHTML = renderToStaticMarkup(<BlogDetail locale="en" article={article} />);
+    expect(en.querySelector(".blog-article__category")?.textContent).toBe("UI/UX");
   });
   it("shows article actions only when the server has verified an administrator", () => {
     const article = sampleArticle(4);

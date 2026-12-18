@@ -54,7 +54,7 @@ export function BlogIntro({ locale, eyebrow, headline, accent, lead }: { locale:
   </header>;
 }
 
-export function BlogDetailHeader({ locale, title, subtitle, imageUrl, imageAlt }: { locale: Locale; title: string; subtitle: string; imageUrl: string; imageAlt: string }) {
+export function BlogDetailHeader({ locale, category, title, subtitle, imageUrl, imageAlt }: { locale: Locale; category?: string; title: string; subtitle: string; imageUrl: string; imageAlt: string }) {
   const titleRef = useRef<HTMLHeadingElement>(null);
   const titleInView = useInView(titleRef, { once: true, amount: .2 });
   const cookieChoice = useCookieChoice();
@@ -63,6 +63,7 @@ export function BlogDetailHeader({ locale, title, subtitle, imageUrl, imageAlt }
   const reveal = headlineReveal(0, .1, 1.5);
   return <MotionConfig reducedMotion="never">
     <header className="blog-article__header">
+      {category && <div className="section-eyebrow--rule"><p className="blog-article__category">{category}</p></div>}
       <h1 ref={titleRef}><span className="blog-detail__title-mask"><motion.span className="blog-detail__title-line" initial={{ ...reveal.initial, filter: "blur(10px)" }} animate={titleReady ? { ...reveal.animate, filter: "blur(0px)" } : { ...reveal.initial, filter: "blur(10px)" }} transition={reveal.transition} onAnimationComplete={() => { if (titleReady) setSubtitleReady(true); }}>{title}</motion.span></span></h1>
       <div className="blog-article__hero-row">
         {subtitle && <motion.p className="blog-article__subtitle" initial={{ opacity: 0, y: 24 }} animate={subtitleReady ? { opacity: 1, y: 0 } : { opacity: 0, y: 24 }} transition={{ duration: .65, ease: [.33, 1, .68, 1] }}><ServiceTypewriter text={subtitle} locale={locale} className="blog-detail__subtitle-text" mode="motion" play={subtitleReady} totalDuration={4.5} /></motion.p>}

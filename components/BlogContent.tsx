@@ -32,9 +32,9 @@ export function BlogDetail({ locale, article, admin = false }: { locale: Locale;
   const subtitle = text.subtitle?.trim() || text.seoDescription;
   const detail = <main id="main" className="container standard-page blog-detail" tabIndex={-1}>
     <article className="blog-article">
-      <BlogDetailHeader locale={locale} title={text.title} subtitle={subtitle} imageUrl={article.heroUrl} imageAlt={text.heroAlt} />
+      <BlogDetailHeader locale={locale} category={text.category?.trim()} title={text.title} subtitle={subtitle} imageUrl={article.heroUrl} imageAlt={text.heroAlt} />
       <div className="blog-article__body" dangerouslySetInnerHTML={{ __html: text.html }} />
-      <div className="blog-article__meta">{text.category && <p className="blog-article__category">{text.category}</p>}<time className="blog-article__date" dateTime={article.publishedAt.toISOString()}>{publishedDate(article, locale)}</time></div>
+      <div className="blog-article__meta"><time className="blog-article__date" dateTime={article.publishedAt.toISOString()}>{publishedDate(article, locale)}</time></div>
       {admin && <BlogDetailAdminActions locale={locale} id={article._id.toHexString()} version={article.version} />}
     </article>
     <div className="blog-detail__bottom"><Link className="button button--outline blog-detail__back" href={pageUrl("blog", locale)}><span aria-hidden="true">←</span><span>{copy.backToArticles}</span></Link></div>
