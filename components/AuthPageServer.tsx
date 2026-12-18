@@ -4,7 +4,7 @@ import type { Locale } from "@/lib/config";
 import { csrfToken, verifySessionCookie } from "@/server/auth/security";
 import AuthScreen, { type AuthView } from "./AuthScreen";
 import BlogAdminScreen from "./BlogAdminScreen";
-import { adminUrl, blogAdminEditUrl } from "@/lib/routing";
+import { adminUrl, blogAdminEditUrl, loginUrl } from "@/lib/routing";
 
 const publicViews = new Set<AuthView>(["login", "forgot", "invite", "reset", "email"]);
 const privateViews = new Set<AuthView>(["home", "profile", "administrators", "articles"]);
@@ -17,7 +17,7 @@ export default async function AuthPageServer({ locale, segments, returnTo, edit,
   const editTarget = view === "articles" && typeof edit === "string" && /^[a-f0-9]{24}$/.test(edit) && lang === locale ? blogAdminEditUrl(edit, locale) : null;
   const verified = await verifySessionCookie((await cookies()).toString());
   if (publicViews.has(view) && verified && view === "login") redirect(base);
-  if (privateViews.has(view) && !verified) redirect(`${base}/login?returnTo=${encodeURIComponent(editTarget ?? `${base}/${view === "home" ? "" : view}`)}`);
+  if (privateViews.has(view) && !verified) redirect(`${loginUrl(locale)}?returnTo=${encodeURIComponent(editTarget ?? `${base}/${view === "home" ? "" : view}`)}`);
   const returnEditId = typeof returnTo === "string" ? /[?&]edit=([a-f0-9]{24})/.exec(returnTo)?.[1] : undefined;
   const safeEditReturn = returnEditId && blogAdminEditUrl(returnEditId, locale) === returnTo;
   const destination = safeEditReturn ? returnTo! : returnTo && [base, `${base}/profile`, `${base}/administrators`, `${base}/articles`].includes(returnTo) ? returnTo : base;

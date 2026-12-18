@@ -23,6 +23,9 @@ export function blogEditorReturnUrl(slug: string | null, hasEnglish: boolean, la
 export function adminUrl(locale: Locale): string {
   return `${appConfig.paths.admin}${locale === "en" ? "/en" : ""}`;
 }
+export function loginUrl(locale: Locale): string {
+  return `${appConfig.paths.users}${locale === "en" ? "/en" : ""}/login`;
+}
 export function blogAdminEditUrl(id: string, locale: Locale): string {
   return `${adminUrl(locale)}/articles?edit=${encodeURIComponent(id)}&lang=${locale}`;
 }
@@ -67,8 +70,14 @@ export function localeSwitchUrl(route: SiteRoute, locale: Locale, hash = ""): st
   return `${pageUrl(route.page, locale)}${hash}`;
 }
 
+// Redirect old bookmarks first; Next then serves the existing admin page at the new URL.
+export const loginRewrites = locales.map((locale) => ({
+  source: loginUrl(locale), destination: `${adminUrl(locale)}/login`,
+}));
+
 export const canonicalRedirects = [
   ...locales.map((locale) => ({
     source: `${pageUrl("home", locale)}${appConfig.paths.about}`, destination: pageUrl("about", locale), permanent: true,
   })),
+  ...loginRewrites.map(({ source, destination }) => ({ source: destination, destination: source, permanent: true })),
 ];

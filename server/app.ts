@@ -9,6 +9,7 @@ import { blogRouter } from "./blog/routes.js";
 import { getLegacyArticle } from "./blog/service.js";
 
 const localeRedirectPaths: ReadonlyArray<string> = [appConfig.paths.root, appConfig.paths.faq, appConfig.paths.contacts, appConfig.paths.blog];
+const authPagePaths = [appConfig.paths.admin, appConfig.paths.users];
 
 function preferredLocale(cookieHeader: string | undefined): Locale {
   if (parseCookieChoice(cookieHeader) !== "all") return "bg";
@@ -18,7 +19,8 @@ function preferredLocale(cookieHeader: string | undefined): Locale {
 
 function isPublicHtmlRequest(req: express.Request): boolean {
   if (req.method !== "GET" && req.method !== "HEAD") return false;
-  if (req.path === appConfig.paths.health || req.path.startsWith(`${appConfig.paths.api}/`) || req.path === appConfig.paths.api || req.path.startsWith(`${appConfig.paths.admin}/`) || req.path === appConfig.paths.admin || req.path.startsWith("/_next/")) return false;
+  if (req.path === appConfig.paths.health || req.path.startsWith(`${appConfig.paths.api}/`) || req.path === appConfig.paths.api || req.path.startsWith("/_next/")) return false;
+  if (authPagePaths.some((path) => req.path === path || req.path.startsWith(`${path}/`))) return false;
   if (req.path.split("/").at(-1)?.includes(".")) return false;
   return localeRedirectPaths.includes(req.path) || req.get("accept")?.includes("text/html") === true;
 }
@@ -111,7 +113,7 @@ export function createApp(nextHandler: RequestHandler, isReady: () => boolean) {
       res.redirect(301, `${appConfig.paths.blog}/${article.slug}/bg`);
     }).catch(next);
   });
-  app.use(appConfig.paths.admin, (_req, res, next) => {
+  app.use(authPagePaths, (_req, res, next) => {
     res.set("Cache-Control", "private, no-store");
     res.set("X-Robots-Tag", "noindex, nofollow, noarchive");
     res.set("Referrer-Policy", "no-referrer");
