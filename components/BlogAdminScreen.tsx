@@ -11,10 +11,10 @@ import "quill/dist/quill.snow.css";
 type TextFields = { title: string; subtitle?: string; category?: string; html: string; seoTitle: string; seoDescription: string; heroAlt: string; thumbnailAlt: string; updatedAt?: string };
 type Article = { _id: string; slug: string; version: number; heroUrl: string; thumbnailUrl: string; state?: "active" | "deleting" | "deleted"; pendingImageCleanup?: string[]; cleanupStuck?: boolean; locales: { bg: TextFields; en?: TextFields } };
 type ArticleRow = Pick<Article, "_id" | "slug" | "version" | "locales" | "state" | "pendingImageCleanup" | "cleanupStuck">;
-type PendingImage = { name: string; file: File; preview: string };
+type PendingImage = { file: File; preview: string };
 let localImageRegistered = false;
 
-function RichEditor({ initial, onChange, onImage, allowImage, locale }: { initial: string; onChange: (html: string) => void; onImage: (file: File, preview: string) => void; allowImage: boolean; locale: Locale }) {
+function RichEditor({ initial, onChange, onImage, allowImage, locale }: { initial: string; onChange: (html: string) => void; onImage: (file: File, button: HTMLElement | null) => { preview: string; alt: string } | null; allowImage: boolean; locale: Locale }) {
   const host = useRef<HTMLDivElement>(null);
   const linkId = useId();
   const linkHintId = `${linkId}-hint`;
@@ -128,17 +128,16 @@ function RichEditor({ initial, onChange, onImage, allowImage, locale }: { initia
         if (!allowImage) return;
         const picker = document.createElement("input");
         picker.type = "file"; picker.accept = "image/jpeg,image/png,image/webp";
+        const range = quill.getSelection(true);
         picker.onchange = () => {
           const file = picker.files?.[0];
-          if (!file || file.size > appConfig.blog.maxFileBytes) return;
-          const alt = window.prompt("Alt text / Описание на изображението");
-          if (!alt?.trim()) return;
-          const preview = URL.createObjectURL(file);
-          const range = quill.getSelection(true);
+          if (!file || !active) return;
+          const selected = onImageRef.current(file, host.current?.querySelector(".ql-image") ?? null);
+          if (!selected) return;
+          const { preview, alt } = selected;
           quill.insertEmbed(range?.index ?? quill.getLength() - 1, "image", preview, "user");
           const image = [...quill.root.querySelectorAll("img")].find((node) => node.src === preview);
-          if (image) image.alt = alt.trim().slice(0, 180);
-          onImageRef.current(file, preview);
+          if (image) image.alt = alt;
           onChangeRef.current(quill.getSemanticHTML());
         };
         picker.click();
@@ -224,31 +223,135 @@ export default function BlogAdminScreen({ locale, base, csrf, editId, invalidEdi
     if (invalidEdit) { setError(true); setNotice(locale === "bg" ? "Невалиден адрес на статия." : "Invalid article address."); return; }
     if (editId) void open(editId, locale, true);
   }, [editId, invalidEdit, locale]);
-  function addImage(file: File, preview: string) { setPending((items) => [...items, { name: `inline-${items.length}`, file, preview }]); }
+  const noticeId = useId();
+  const [noticeRevision, setNoticeRevision] = useState(0);
+  const noticeTarget = useRef<HTMLElement | null>(null);
+  const submitButton = useRef<HTMLButtonElement>(null);
+  const saving = useRef(false);
+
+  useEffect(() => {
+    const target = noticeTarget.current;
+    if (!notice || !target || busy) return;
+    if (target !== submitButton.current) target.setAttribute("aria-describedby", noticeId);
+    noticeTarget.current = null;
+    target.focus();
+    return () => { if (target.getAttribute("aria-describedby") === noticeId) target.removeAttribute("aria-describedby"); };
+  }, [notice, noticeId, noticeRevision, busy]);
+
+  function uploadError(code: string, target: HTMLElement | null = submitButton.current) {
+    const { maxFileBytes, maxImages, maxTotalBytes, maxHtmlBytes, maxPixels } = appConfig.blog;
+    const mb = maxFileBytes / 1024 ** 2;
+    const decimal = (maxFileBytes / 1e6).toFixed(2);
+    const total = maxTotalBytes / 1024 ** 2;
+    const messages: Record<string, string> = {
+      file_too_large: bg ? `Изберете снимка до ${mb} MiB (около ${decimal.replace(".", ",")} MB).` : `Choose an image up to ${mb} MiB (about ${decimal} MB).`,
+      processed_too_large: bg ? `След обработка снимката надвишава ${mb} MiB. Намалете резолюцията ѝ.` : `The processed image exceeds ${mb} MiB. Reduce its resolution.`,
+      image_too_many_pixels: bg ? `Намалете резолюцията на снимката до ${maxPixels / 1e6} мегапиксела.` : `Reduce the image resolution to ${maxPixels / 1e6} megapixels or less.`,
+      invalid_image: bg ? "Изберете валидна статична снимка във формат JPEG, PNG или WebP." : "Choose a valid still JPEG, PNG or WebP image.",
+      translation_files: bg ? "За превода използвайте вече записаните снимки." : "Use the saved images for the translation.",
+      too_many_images: bg ? `Можете да качите до ${maxImages} снимки наведнъж, включително основната снимка и миниатюрата.` : `Upload up to ${maxImages} images at a time, including the main image and thumbnail.`,
+      form_too_large: bg ? `Снимките и текстът заедно надвишават ${total} MiB. Намалете размера им и опитайте отново.` : `Images and text together exceed ${total} MiB. Reduce their size and try again.`,
+      field_too_large: bg ? `Едно от текстовите полета надвишава ${maxHtmlBytes / 1024} KiB. Съкратете текста и опитайте отново.` : `A text field exceeds ${maxHtmlBytes / 1024} KiB. Shorten the text and try again.`,
+      rejected: bg ? "Сървърът отказа качването. Проверете размера и броя на файловете и полетата." : "The server rejected the upload. Check the size and number of files and fields.",
+      invalid: bg ? "Проверете полетата и файловете и опитайте отново." : "Check the fields and files and try again.",
+      uncertain: bg ? "Не успяхме да потвърдим записа. Проверете връзката и дали статията е запазена, преди да опитате отново." : "We could not confirm the save. Check your connection and whether the article was saved before trying again.",
+      conflict: bg ? "Статията е променена другаде. Копирайте промените си, преди да я отворите отново." : "Article changed elsewhere. Copy your changes before reopening it.",
+      createConflict: bg ? "Последните промени не са потвърдени. Оставете черновата отворена и проверете списъка със статии в друг раздел." : "Your latest changes are unconfirmed. Keep this draft open and check the article list in another tab.",
+      expired: bg ? "Сесията е изтекла. Оставете черновата отворена и влезте отново в друг раздел." : "Your session expired. Keep this draft open and sign in again in another tab.",
+      failed: bg ? "Записът не успя. Проверете полетата и опитайте отново." : "Save failed. Check the fields and try again.",
+    };
+    noticeTarget.current = target;
+    setNoticeRevision((revision) => revision + 1);
+    setError(true);
+    setNotice(messages[code]);
+  }
+  function selectImage(input: HTMLInputElement, setFile: (value: File | null) => void) {
+    const file = input.files?.[0] ?? null;
+    if (file && file.size > appConfig.blog.maxFileBytes) {
+      input.value = "";
+      setFile(null);
+      return uploadError("file_too_large", input);
+    }
+    setFile(file);
+    setNotice("");
+  }
+  function addImage(file: File, button: HTMLElement | null) {
+    if (file.size > appConfig.blog.maxFileBytes) {
+      uploadError("file_too_large", button);
+      return null;
+    }
+    const alt = window.prompt("Alt text / Описание на изображението")?.trim();
+    if (!alt) return null;
+    const preview = URL.createObjectURL(file);
+    setNotice("");
+    setPending((items) => [...items, { file, preview }]);
+    return { preview, alt: alt.slice(0, 180) };
+  }
   async function save(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault(); if (busy) return;
+    event.preventDefault();
+    if (busy || saving.current) return;
+    saving.current = true;
     setBusy(true); setNotice("");
     let destination: string | undefined;
     try {
       const body = new FormData();
       for (const key of ["title", "subtitle", "category", "seoTitle", "seoDescription", "heroAlt", "thumbnailAlt"] as const) body.set(key, form[key] ?? "");
       let html = form.html;
-      for (const item of pending) if (html.includes(`src="${item.preview}"`)) { html = html.replaceAll(`src="${item.preview}"`, `src="pending:${item.name}"`); body.append(item.name, item.file); }
-      body.set("html", html); body.set("locale", language);
+      let index = 0;
+      if (language === "bg") {
+        for (const { preview, file } of pending) {
+          const marker = `src="${preview}"`;
+          if (!html.includes(marker)) continue;
+          const name = `inline-${index++}`;
+          html = html.replaceAll(marker, `src="pending:${name}"`);
+          body.append(name, file);
+        }
+        if (hero) body.set("hero", hero);
+        if (thumbnail) body.set("thumbnail", thumbnail);
+      }
+      body.set("html", html);
+      body.set("locale", language);
       if (article) body.set("version", String(article.version)); else body.set("createKey", createKey.current);
-      if (language === "bg") { if (hero) body.set("hero", hero); if (thumbnail) body.set("thumbnail", thumbnail); }
+
+      const encoder = new TextEncoder();
+      let bytes = 0, count = 0;
+      for (const value of body.values()) {
+        if (typeof value === "string") {
+          // Browser multipart serialization normalizes line breaks before encoding.
+          const size = encoder.encode(value.replace(/\r\n|\r|\n/g, "\r\n")).length;
+          if (size > appConfig.blog.maxHtmlBytes) return uploadError("field_too_large");
+          bytes += size;
+        } else {
+          if (++count > appConfig.blog.maxImages) return uploadError("too_many_images");
+          if (value.size > appConfig.blog.maxFileBytes) return uploadError("file_too_large");
+          bytes += value.size;
+        }
+      }
+      if (bytes > appConfig.blog.maxTotalBytes) return uploadError("form_too_large");
       const path = `${appConfig.paths.blogApi}/admin${article ? `/${article._id}` : ""}`;
       let response = await fetch(path, { method: article ? "PUT" : "POST", credentials: "same-origin", headers: { "x-csrf-token": csrfRef.current }, body });
       if (response.status === 403) {
         const refreshed = await fetch(`${appConfig.paths.authApi}/csrf`, { credentials: "same-origin", cache: "no-store" });
+        if (refreshed.status === 401) return uploadError("expired");
         if (refreshed.ok) { csrfRef.current = (await refreshed.json()).csrf; response = await fetch(path, { method: article ? "PUT" : "POST", credentials: "same-origin", headers: { "x-csrf-token": csrfRef.current }, body }); }
       }
-      if (!response.ok) throw new Error(String(response.status));
+      if (!response.ok) {
+        if (response.status === 408) return uploadError("uncertain");
+        if (response.status === 401) return uploadError("expired");
+        if (response.status === 409) return uploadError(article ? "conflict" : "createConflict");
+        if (response.status === 415) return uploadError("invalid");
+        if (response.status !== 400 && response.status !== 413) return uploadError("failed");
+        const data = await response.json().catch(() => null);
+        const code = data?.code;
+        if (response.status === 400) return uploadError(["invalid_image", "translation_files"].includes(code) ? code : "invalid");
+        const known = ["file_too_large", "processed_too_large", "image_too_many_pixels", "too_many_images", "form_too_large", "field_too_large"];
+        return uploadError(known.includes(code) ? code : "rejected");
+      }
       const saved = (await response.json()).article as Article | null;
-      if (!saved?.slug) throw new Error("409");
+      if (!saved?.slug) return uploadError("uncertain");
       destination = blogArticleUrl(saved.slug, language);
-    } catch (cause) { setError(true); setNotice(String(cause) === "Error: 409" ? (bg ? "Статията е променена другаде. Заредете я отново." : "Article changed elsewhere. Reload it.") : (bg ? "Записът не успя. Проверете полетата и опитайте отново." : "Save failed. Check the fields and try again.")); }
-    finally { if (!destination) setBusy(false); }
+    } catch { uploadError("uncertain"); }
+    finally { if (!destination) { saving.current = false; setBusy(false); } }
     if (destination) window.location.assign(destination);
   }
   async function remove(target: ArticleRow) {
@@ -296,7 +399,7 @@ export default function BlogAdminScreen({ locale, base, csrf, editId, invalidEdi
   const returnUrl = blogEditorReturnUrl(article?.slug ?? null, Boolean(article?.locales.en), language, locale);
   return <div className="auth-page"><header className="auth-header"><div className="container auth-header__inner"><Link href={pageUrl("home", locale)} aria-label={bg ? "WebCreativeTeam — начало" : "WebCreativeTeam — home"}><Image src={appConfig.brandLogoPath} alt="" width={280} height={77} unoptimized /></Link><Link href={base}>{bg ? "Администрация" : "Administration"}</Link></div></header>
     <main className="container auth-main" id="main"><div className="auth-panel"><h1>{bg ? "Статии" : "Articles"}</h1>
-      {notice && <p className={error ? "form-message" : "form-message form-message--success"} role={error ? "alert" : "status"}>{notice}</p>}
+      {notice && <p id={noticeId} className={error ? "form-message" : "form-message form-message--success"} role={error ? "alert" : "status"}>{notice}</p>}
       <button type="button" className="button button--outline" onClick={() => start(null)} disabled={busy}>{bg ? "Нова статия" : "New article"}</button>
       <ul className="auth-list">{rows.map((row) => <li key={row._id}><span>{row.locales.bg.title} {row.locales.en ? "· EN" : "· BG"}{row.pendingImageCleanup?.length ? (bg ? " · Изчаква почистване" : " · Cleanup pending") : ""}{row.cleanupStuck ? (bg ? " · Нужна е проверка" : " · Needs attention") : ""}</span><span><button type="button" aria-label={`${bg ? "Редактирай" : "Edit"} ${row.locales.bg.title}`} onClick={() => void open(row._id)} disabled={busy}>{bg ? "Редактирай" : "Edit"}</button> <button type="button" aria-label={`${bg ? "Превод на" : "Translate"} ${row.locales.bg.title}`} onClick={() => void open(row._id, "en")} disabled={busy}>{bg ? "Превод" : "Translation"}</button> <button type="button" aria-label={`${bg ? "Изтрий" : "Delete"} ${row.locales.bg.title}`} onClick={() => void remove(row)} disabled={busy}>{bg ? "Изтрий" : "Delete"}</button>{row.pendingImageCleanup?.length ? <button type="button" onClick={() => void retryCleanup(row)} disabled={busy}>{bg ? "Повтори почистването" : "Retry cleanup"}</button> : null}</span></li>)}</ul>
       {!targetBlocked && <section><h2>{article ? language === "en" ? (bg ? "Английски превод" : "English translation") : (bg ? "Редакция" : "Edit") : (bg ? "Нова статия на български" : "New article in Bulgarian")}</h2>
@@ -309,9 +412,9 @@ export default function BlogAdminScreen({ locale, base, csrf, editId, invalidEdi
           <label>SEO description<textarea value={form.seoDescription} onChange={(event) => field("seoDescription", event.target.value)} maxLength={160} required /></label>
           <label>{bg ? "Alt за основното изображение" : "Main image alt"}<input value={form.heroAlt} onChange={(event) => field("heroAlt", event.target.value)} maxLength={180} required /></label>
           <label>{bg ? "Alt за миниатюрата" : "Thumbnail alt"}<input value={form.thumbnailAlt} onChange={(event) => field("thumbnailAlt", event.target.value)} maxLength={180} required /></label>
-          {language === "bg" && <><label>{bg ? "Основно изображение" : "Main image"}<input type="file" accept="image/jpeg,image/png,image/webp" required={!article} onChange={(event) => setHero(event.target.files?.[0] ?? null)} /></label><label>{bg ? "Миниатюра" : "Thumbnail"}<input type="file" accept="image/jpeg,image/png,image/webp" required={!article} onChange={(event) => setThumbnail(event.target.files?.[0] ?? null)} /><small className="form-hint">{bg ? "Препоръчително съотношение 2:1 за картата в блога." : "Recommended 2:1 ratio for the blog card."}</small></label></>}
+          {language === "bg" && <><label>{bg ? "Основно изображение" : "Main image"}<input key={editorKey} type="file" accept="image/jpeg,image/png,image/webp" required={!article} onChange={(event) => selectImage(event.currentTarget, setHero)} /></label><label>{bg ? "Миниатюра" : "Thumbnail"}<input key={editorKey} type="file" accept="image/jpeg,image/png,image/webp" required={!article} onChange={(event) => selectImage(event.currentTarget, setThumbnail)} /><small className="form-hint">{bg ? "Препоръчително съотношение 2:1 за картата в блога." : "Recommended 2:1 ratio for the blog card."}</small></label></>}
           <div><label>{bg ? "Съдържание" : "Content"}</label><RichEditor key={editorKey} initial={form.html} onChange={(html) => field("html", html)} onImage={addImage} allowImage={language === "bg"} locale={locale} /></div>
-          <button className="button button--orange" disabled={busy}>{busy ? (bg ? "Записване…" : "Saving…") : (bg ? "Запази" : "Save")}</button>
+          <button ref={submitButton} className="button button--orange" disabled={busy}>{busy ? (bg ? "Записване…" : "Saving…") : (bg ? "Запази" : "Save")}</button>
           <button type="button" className="button button--outline" disabled={busy} aria-label={bg ? "Отказ от редакцията" : "Cancel article editing"} onClick={() => window.location.assign(returnUrl)}>{bg ? "Отказ" : "Cancel"}</button>
           {article && <button type="button" className="button button--outline" disabled={busy} onClick={() => void remove(article)}>{bg ? "Изтрий статията" : "Delete article"}</button>}
         </form>

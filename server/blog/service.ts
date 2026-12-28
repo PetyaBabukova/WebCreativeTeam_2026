@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { Storage } from "@google-cloud/storage";
-import { ObjectId, type Collection } from "mongodb";
+import { MongoServerError, ObjectId, type Collection, type Db } from "mongodb";
 import sanitizeHtml from "sanitize-html";
 import sharp from "sharp";
 import { appConfig, blogLinkUrl, type Locale } from "../../lib/config.ts";
@@ -8,7 +8,7 @@ import { authCollections, authConnection } from "../auth/db.ts";
 
 export type BlogText = { title: string; subtitle?: string; category?: string; html: string; seoTitle: string; seoDescription: string; heroAlt: string; thumbnailAlt: string; updatedAt: Date };
 export type Article = {
-  _id: ObjectId; slug: string; legacyId?: string; createKey?: string; publishedAt: Date; updatedAt: Date;
+  _id: ObjectId; slug: string; legacyId?: string; createKey?: string; createFingerprint?: string; publishedAt: Date; updatedAt: Date;
   version: number; createdBy: ObjectId; updatedBy: ObjectId; heroUrl: string; thumbnailUrl: string;
   locales: { bg: BlogText; en?: BlogText };
   state?: "active" | "deleting" | "deleted"; deletedAt?: Date;
@@ -20,10 +20,16 @@ type CleanupMarker = {
 };
 export type Upload = { name: string; bytes: Buffer };
 export type LegacyArticle = { _id: ObjectId; articleTitle: string; articleImage: string; articleThumbnailImage: string; articleAlt: string; articleContent: string; articleMetaTitle: string; articleMetaDescription: string; dateCreated: string };
-export class BlogError extends Error { constructor(public status: number, message: string) { super(message); } }
+export class BlogError extends Error {
+  constructor(public status: number, message: string, public code?:
+    | "file_too_large" | "processed_too_large" | "image_too_many_pixels" | "invalid_image" | "translation_files"
+    | "too_many_images" | "form_too_large" | "field_too_large" | "invalid_fields" | "request_too_large" | "upload_timeout") {
+    super(message);
+  }
+}
 
 const storage = new Storage({ retryOptions: { totalTimeout: appConfig.blog.storageRetryTotalTimeoutSeconds } });
-let indexes: Promise<void> | undefined;
+const indexes = new WeakMap<Db, Promise<void>>();
 
 export type StorageErrorInfo = { name: string; status?: number; numericCode?: number; code?: string; reason?: string };
 const accessReasons = new Set(["invalid_grant", "invalid_client", "unauthorized_client", "invalid_target", "no_credentials"]);
@@ -192,21 +198,41 @@ export async function imageArticleVisible(id: string): Promise<boolean> {
   return Boolean(await (await articles()).findOne({ _id: new ObjectId(id), ...activeArticle }, { projection: { _id: 1 } }));
 }
 async function ensureIndexes() {
-  indexes ??= (async () => { const collection = await articles(); await collection.createIndex({ slug: 1 }, { unique: true }); await collection.createIndex({ legacyId: 1 }, { unique: true, partialFilterExpression: { legacyId: { $exists: true } } }); await collection.createIndex({ createKey: 1 }, { unique: true, partialFilterExpression: { createKey: { $exists: true } } }); await collection.createIndex({ publishedAt: -1 }); await (await markers()).createIndex({ createKey: 1 }, { unique: true, partialFilterExpression: { createKey: { $exists: true } } }); })().catch((error: unknown) => { indexes = undefined; throw error; });
-  await indexes;
+  const { db } = await authConnection();
+  let ready = indexes.get(db);
+  if (!ready) {
+    ready = (async () => {
+      const collection = db.collection<Article>(appConfig.blog.collection);
+      const uniqueKey = { unique: true, partialFilterExpression: { createKey: { $exists: true } } };
+      await collection.createIndex({ slug: 1 }, { unique: true });
+      await collection.createIndex({ legacyId: 1 }, { unique: true, partialFilterExpression: { legacyId: { $exists: true } } });
+      await collection.createIndex({ createKey: 1 }, uniqueKey);
+      await collection.createIndex({ publishedAt: -1 });
+      await db.collection<CleanupMarker>(appConfig.blog.cleanupCollection).createIndex({ createKey: 1 }, uniqueKey);
+    })().catch((error: unknown) => { indexes.delete(db); throw error; });
+    indexes.set(db, ready);
+  }
+  await ready;
 }
 async function upload(id: ObjectId, item: Upload, batchId: string, deadline: number, existing = false): Promise<{ url: string; created: boolean }> {
   const role = item.name;
-  if (!/^(hero|thumbnail|inline-(?:[0-9]|1[0-9]))$/.test(role) || item.bytes.length > appConfig.blog.maxFileBytes) throw new BlogError(400, "Invalid image");
+  if (!/^(hero|thumbnail|inline-(?:[0-9]|1[0-9]))$/.test(role)) throw new BlogError(400, "Invalid image");
+  if (item.bytes.length > appConfig.blog.maxFileBytes) throw new BlogError(413, "Image too large", "file_too_large");
   let processed: Buffer;
   try {
     const image = sharp(item.bytes, { limitInputPixels: appConfig.blog.maxPixels, animated: false, failOn: "error" });
     const metadata = await image.metadata();
-    if (!["jpeg", "png", "webp"].includes(metadata.format ?? "") || (metadata.pages ?? 1) !== 1) throw new BlogError(400, "Invalid image format");
+    if (!["jpeg", "png", "webp"].includes(metadata.format ?? "") || (metadata.pages ?? 1) !== 1) throw new BlogError(400, "Invalid image format", "invalid_image");
     const width = role === "thumbnail" ? 800 : role === "hero" ? 2400 : 1600;
     processed = await image.rotate().resize({ width, withoutEnlargement: true }).webp({ quality: 82 }).toBuffer();
-    if (processed.length > appConfig.blog.maxFileBytes) throw new BlogError(413, "Image too large");
-  } catch (error) { throw error instanceof BlogError ? error : new BlogError(400, "Invalid image format"); }
+    if (processed.length > appConfig.blog.maxFileBytes) throw new BlogError(413, "Image too large", "processed_too_large");
+  } catch (error) {
+    if (error instanceof BlogError) throw error;
+    if (error instanceof Error && error.message === "Input image exceeds pixel limit") {
+      throw new BlogError(413, "Image resolution too high", "image_too_many_pixels");
+    }
+    throw new BlogError(400, "Invalid image format", "invalid_image");
+  }
   const hash = createHash("sha256").update(processed).digest("hex");
   const key = `${appConfig.blog.imagePrefix}/${id.toHexString()}/${role}/${hash}-${batchId}.webp`;
   if (Date.now() >= deadline) throw new BlogError(503, "Image upload timed out");
@@ -524,12 +550,12 @@ export async function listArticles(locale: Locale, page = 1) {
   const filter = locale === "en" ? { ...activeArticle, "locales.en": { $exists: true } } : activeArticle;
   const total = await collection.countDocuments(filter);
   if (page > 1 && (page - 1) * appConfig.blog.pageSize >= total) throw new BlogError(404, "Page not found");
-  const rows = await collection.find(filter, { projection: { "locales.bg.html": 0, "locales.en.html": 0 } }).sort({ publishedAt: -1, _id: -1 }).skip((page - 1) * appConfig.blog.pageSize).limit(appConfig.blog.pageSize).toArray();
+  const rows = await collection.find(filter, { projection: { createFingerprint: 0, "locales.bg.html": 0, "locales.en.html": 0 } }).sort({ publishedAt: -1, _id: -1 }).skip((page - 1) * appConfig.blog.pageSize).limit(appConfig.blog.pageSize).toArray();
   return { rows, total, pages: Math.max(1, Math.ceil(total / appConfig.blog.pageSize)) };
 }
 export async function getArticle(slug: string, locale: Locale) {
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) || slug.length > 90) return null;
-  const article = await (await articles()).findOne({ slug, ...activeArticle });
+  const article = await (await articles()).findOne({ slug, ...activeArticle }, { projection: { createFingerprint: 0 } });
   if (!article || !article.locales[locale]) return null;
   article.locales[locale].html = cleanHtml(article.locales[locale].html, article._id);
   return article;
@@ -538,13 +564,19 @@ export async function getLegacyArticle(id: string) {
   if (!ObjectId.isValid(id) || id.length !== 24) return null;
   return (await articles()).findOne({ legacyId: id.toLowerCase(), ...activeArticle }, { projection: { slug: 1 } });
 }
-export async function adminArticles() { return (await articles()).find(activeArticle, { projection: { "locales.bg.html": 0, "locales.en.html": 0 } }).sort({ publishedAt: -1 }).toArray(); }
+export async function adminArticles() { return (await articles()).find(activeArticle, { projection: { createFingerprint: 0, "locales.bg.html": 0, "locales.en.html": 0 } }).sort({ publishedAt: -1 }).toArray(); }
 export async function adminArticle(id: string) {
   if (!ObjectId.isValid(id) || id.length !== 24) return null;
-  const article = await (await articles()).findOne({ _id: new ObjectId(id), ...activeArticle });
+  const article = await (await articles()).findOne({ _id: new ObjectId(id), ...activeArticle }, { projection: { createFingerprint: 0 } });
   if (article) for (const locale of ["bg", "en"] as const) if (article.locales[locale]) article.locales[locale].html = cleanHtml(article.locales[locale].html, article._id);
   return article;
 }
+// Only explicit rejection proves that new files cannot be referenced by this write.
+// Other errors (including write-concern timeouts) require the existing image audit.
+function rejectedWrite(error: unknown) {
+  return error instanceof MongoServerError && (error.code === 11000 || error.code === 121 || error.hasErrorLabel("NoWritesPerformed"));
+}
+
 export async function createArticle(input: Record<string, unknown>, files: Upload[], actor: ObjectId) {
   ensureKeys(input, ["locale", "title", "subtitle", "category", "html", "seoTitle", "seoDescription", "heroAlt", "thumbnailAlt", "createKey"]);
   if (input.locale !== "bg") throw new BlogError(400, "Create in Bulgarian first");
@@ -554,8 +586,21 @@ export async function createArticle(input: Record<string, unknown>, files: Uploa
   if (!/^[0-9a-f-]{36}$/.test(createKey)) throw new BlogError(400, "Invalid request key");
   await ensureIndexes();
   const collection = await articles();
+  // Match the exact submitted values and file roles, independent of multipart order.
+  const values = Object.keys(input).sort().map((key) => [key, input[key]]);
+  const uploads = files.map(({ name, bytes }) => [name, createHash("sha256").update(bytes).digest("hex")])
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  const createFingerprint = createHash("sha256").update(JSON.stringify([values, uploads])).digest("hex");
+  function replay(saved: Article) {
+    if (!activeState(saved)) throw new BlogError(409, "Previous article is being deleted");
+    if (saved.version !== 1 || saved.createFingerprint !== createFingerprint || !saved.createdBy.equals(actor)) {
+      throw new BlogError(409, "Article changed; check the saved article");
+    }
+    delete saved.createFingerprint;
+    return saved;
+  }
   const prior = await collection.findOne({ createKey });
-  if (prior) { if (!activeState(prior)) throw new BlogError(409, "Previous article is being deleted"); return prior; }
+  if (prior) return replay(prior);
   if (await (await markers()).findOne({ createKey }, { projection: { _id: 1 } })) throw new BlogError(409, "Previous article is being deleted");
   const id = new ObjectId();
   const uploaded = await uploadedHtml(input, files, id);
@@ -563,14 +608,19 @@ export async function createArticle(input: Record<string, unknown>, files: Uploa
   const article: Article = { _id: id, slug: slugTitle(uploaded.text.title, id), createKey, publishedAt: now, updatedAt: now, version: 1, createdBy: actor, updatedBy: actor, heroUrl: uploaded.heroUrl, thumbnailUrl: uploaded.thumbnailUrl, locales: { bg: uploaded.text } };
   try {
     if (await (await markers()).findOne({ createKey }, { projection: { _id: 1 } })) throw new BlogError(409, "Previous article is being deleted");
-    await collection.insertOne(article); return article;
-  }
-  catch (error) {
-    const duplicate = await collection.findOne({ createKey });
+  } catch (error) {
     await discardImages(id, uploaded.created);
-    if (duplicate) { if (!activeState(duplicate)) throw new BlogError(409, "Previous article is being deleted"); return duplicate; }
-    if (await (await markers()).findOne({ createKey }, { projection: { _id: 1 } })) throw new BlogError(409, "Previous article is being deleted");
     throw error;
+  }
+  try {
+    await collection.insertOne({ ...article, createFingerprint });
+    return article;
+  } catch (error) {
+    // A lost acknowledgement can follow a successful write. Never discard a winner's files.
+    const winner = await collection.findOne({ createKey });
+    if (winner ? !winner._id.equals(id) : rejectedWrite(error)) await discardImages(id, uploaded.created);
+    if (!winner) throw error;
+    return replay(winner);
   }
 }
 export async function updateArticle(id: string, input: Record<string, unknown>, files: Upload[], actor: ObjectId) {
@@ -580,7 +630,7 @@ export async function updateArticle(id: string, input: Record<string, unknown>, 
   const version = Number(input.version);
   if (!Number.isSafeInteger(version) || version < 1) throw new BlogError(400, "Invalid version");
   const locale = input.locale;
-  if (locale === "en" && files.length) throw new BlogError(400, "Use existing article images for translation");
+  if (locale === "en" && files.length) throw new BlogError(400, "Use existing article images for translation", "translation_files");
   const collection = await articles();
   const previous = await collection.findOne({ _id: new ObjectId(id) });
   if (!previous) throw new BlogError(404, "Article not found");
@@ -606,12 +656,15 @@ export async function updateArticle(id: string, input: Record<string, unknown>, 
     ...(appConfig.blog.lifecycleWritesEnabled && obsolete.length ? { $addToSet: { pendingImageCleanup: { $each: obsolete } } } : {}) };
   let before: Article | null;
   try { before = await collection.findOneAndUpdate({ _id: previous._id, version, ...activeArticle }, update, { returnDocument: "before" }); }
-  catch (error) { await discardImages(previous._id, uploaded.created); throw error; }
+  catch (error) {
+    if (rejectedWrite(error)) await discardImages(previous._id, uploaded.created);
+    throw error;
+  }
   if (!before) {
     await discardImages(previous._id, uploaded.created);
     throw new BlogError(409, "Article changed; reload before saving");
   }
-  const current = await collection.findOne({ _id: previous._id });
+  const current = await collection.findOne({ _id: previous._id }, { projection: { createFingerprint: 0 } });
   if (appConfig.blog.lifecycleWritesEnabled) void processDueBlogCleanup();
   else if (current) await removeUnused(before, current);
   if (!current || !activeState(current)) throw new BlogError(409, "Article changed; reload before saving");

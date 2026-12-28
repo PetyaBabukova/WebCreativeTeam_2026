@@ -1,10 +1,10 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Request, Response } from "express";
-import { ObjectId, type ClientSession } from "mongodb";
+import { MongoServerError, ObjectId, type ClientSession } from "mongodb";
 import ipaddr from "ipaddr.js";
 import { appConfig } from "../../lib/config.ts";
-import { authCookieConfig, authPublicOrigin } from "./config.ts";
-import { authCollections, authConnection, type AdminUser, type AuthSession } from "./db.ts";
+import { authCookieConfig, authPublicOrigin, operationKeys } from "./config.ts";
+import { authCollections, authConnection, operationReadiness, transactionOperation, withDatabaseTransaction, type AdminUser, type AuthConnection, type AuthOperation, type AuthSession } from "./db.ts";
 
 export function normalizeEmail(value: string): string {
   const email = value.trim().toLowerCase();
@@ -55,7 +55,7 @@ export async function assertRecentReauth(verified: VerifiedSession, transaction:
     _id: verified.session._id, userId: verified.user._id, authGeneration: verified.user.authGeneration,
     reauthUntil: { $gt: now }, idleExpiresAt: { $gt: now }, absoluteExpiresAt: { $gt: now },
     createdAt: { $gt: new Date(now.getTime() - appConfig.auth.absoluteSeconds * 1000) },
-  }, { $inc: { sensitiveSerial: 1 } }, { session: transaction });
+  }, { $inc: { sensitiveSerial: 1 } }, transactionOperation(transaction));
   if (result.modifiedCount !== 1) throw new ReauthRequiredError("Reauthentication required");
 }
 export function isSessionCurrent(session: AuthSession, now = new Date()): boolean {
@@ -114,7 +114,7 @@ export async function createSession(userId: ObjectId, authGeneration: number, de
     absoluteExpiresAt, deviceLabel: deviceLabel.slice(0, 120), csrfSecret: randomToken(),
   };
   const { db } = await authConnection();
-  await authCollections(db).sessions.insertOne(session, { session: transaction });
+  await authCollections(db).sessions.insertOne(session, transactionOperation(transaction));
   return raw;
 }
 
@@ -136,7 +136,7 @@ export function privateResponse(res: Response) {
   res.set("X-Frame-Options", "DENY");
 }
 
-export async function enforceLimit(key: string, limit: number): Promise<boolean> {
+async function incrementLimit(key: string, session?: ClientSession) {
   const { db } = await authConnection();
   const { limits } = authCollections(db);
   const bucket = Math.floor(Date.now() / (appConfig.auth.limitWindowSeconds * 1000));
@@ -144,12 +144,168 @@ export async function enforceLimit(key: string, limit: number): Promise<boolean>
   const expiresAt = new Date((bucket + 1) * appConfig.auth.limitWindowSeconds * 1000);
   let record;
   try {
-    record = await limits.findOneAndUpdate({ _id: id }, { $inc: { count: 1 }, $setOnInsert: { expiresAt } }, { upsert: true, returnDocument: "after" });
+    record = await limits.findOneAndUpdate({ _id: id }, { $inc: { count: 1 }, $setOnInsert: { expiresAt } }, { ...transactionOperation(session), upsert: true, returnDocument: "after" });
   } catch (error) {
-    if (!(error && typeof error === "object" && "code" in error && error.code === 11000)) throw error;
+    if (session || !(error && typeof error === "object" && "code" in error && error.code === 11000)) throw error;
     record = await limits.findOneAndUpdate({ _id: id }, { $inc: { count: 1 } }, { returnDocument: "after" });
   }
-  return (record?.count ?? limit + 1) <= limit;
+  if (!record) throw new Error("Rate counter unavailable");
+  return record.count;
+}
+
+export async function enforceLimit(key: string, limit: number, session?: ClientSession): Promise<boolean> {
+  return await incrementLimit(key, session) <= limit;
+}
+
+const operationConfig = appConfig.auth.operations;
+type Action = keyof typeof operationConfig.paths | "bootstrap" | "recover-owner";
+export type PublicAttempt = { key: string; context: string; ip: string };
+type Operation = {
+  key: string;
+  action: Action;
+  actor: string;
+  parameters: string[];
+  ip?: string;
+  verified?: VerifiedSession;
+  statusOnly?: boolean;
+};
+export class OperationError extends Error {
+  constructor(readonly status: 400 | 409 | 429 | 503) { super("Operation unavailable"); }
+}
+
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+export function operationDeadline(key: string, cli = false, statusOnly = false) {
+  const parts = key.split(".");
+  if (parts.length !== 3 || parts[0] !== "v1" || !/^\d{10}$/.test(parts[1]) || !uuid.test(parts[2])) throw new OperationError(400);
+  const started = Number(parts[1]) * 1000;
+  const end = started + (cli ? operationConfig.operatorSeconds : operationConfig.httpSeconds) * 1000;
+  if (!statusOnly && (started > Date.now() + operationConfig.clockSkewSeconds * 1000 || Date.now() >= end)) throw new OperationError(400);
+  return new Date(end);
+}
+
+export function requestKey(req: Request) {
+  const key = req.get(operationConfig.keyHeader) ?? "";
+  operationDeadline(key);
+  return key;
+}
+
+export function publicAttempt(req: Request): PublicAttempt {
+  const context = req.get(operationConfig.contextHeader) ?? "";
+  if (!uuid.test(context)) throw new OperationError(400);
+  return { key: requestKey(req), context, ip: clientIpBucket(req.ip) };
+}
+
+type Keys = ReturnType<typeof operationKeys>;
+function mac(key: Buffer, fields: string[]) {
+  return createHmac("sha256", key).update(JSON.stringify(fields)).digest("hex");
+}
+
+// Charge both versions in a rotation window so changing the active version
+// never grants a second allowance for the same address.
+function addressBuckets(keys: Keys, email: string) {
+  return keys.map(({ key }) => mac(key, ["forgot-limit-v1", email])).sort();
+}
+
+export async function allowResetRequest(attempt: PublicAttempt, email: string) {
+  if (!await enforceLimit(`forgot-ip:${attempt.ip}`, appConfig.auth.sensitiveLimit * 3)) return false;
+  const keys = await operationReadiness((await authConnection()).db);
+  const counts = await Promise.all(addressBuckets(keys, email).map((bucket) => enforceLimit("forgot-email:" + bucket, appConfig.auth.sensitiveLimit)));
+  return counts.every(Boolean);
+}
+
+async function chargeOperation(spec: Operation, keys: Keys, session: ClientSession) {
+  const { action, actor, ip, parameters } = spec;
+  const { loginLimit, sensitiveLimit } = appConfig.auth;
+  const charge = async (target: string, limit: number) => {
+    if (!await enforceLimit(`operations:${action}:${target}`, limit, session)) throw new OperationError(429);
+  };
+  if (action === "login") {
+    await charge("account:" + parameters[1], loginLimit);
+    await charge("ip:" + ip, loginLimit * 3);
+  } else if (action === "forgot") {
+    await charge("ip:" + ip, sensitiveLimit * 3);
+    for (const id of addressBuckets(keys, parameters[0])) await charge("address:" + id, sensitiveLimit);
+  } else if (action === "bootstrap" || action === "recover-owner") {
+    await charge("operator", operationConfig.operatorLimit);
+  } else await charge("actor:" + actor, operationConfig.privateLimit);
+}
+
+async function checkPrincipal(connection: AuthConnection, spec: Operation, session?: ClientSession) {
+  if (!spec.verified) return;
+  const { user, session: original } = spec.verified;
+  const { sessions, users } = authCollections(connection.db);
+  const options = session ? transactionOperation(session) : { readPreference: "primary" as const, readConcern: { level: "majority" as const } };
+  const current = await sessions.findOne({ _id: original._id, userId: user._id, authGeneration: user.authGeneration }, options);
+  if (!current || !isSessionCurrent(current)
+    || !await users.findOne({ _id: user._id, status: "active", authGeneration: user.authGeneration }, { ...options, projection: { _id: 1 } })) {
+    throw new OperationError(409);
+  }
+  if (spec.action !== "email" && !hasRecentReauth(current)) throw new ReauthRequiredError("Reauthentication required");
+}
+
+// This wrapper owns only the seven operations with a durable receipt. All
+// business writes, including the outbox and the quota, share its transaction.
+export async function runOperation<T>(connection: AuthConnection, spec: Operation, work: (session: ClientSession) => Promise<T>) {
+  const { key, action, actor, parameters, statusOnly } = spec;
+  const cli = action === "bootstrap" || action === "recover-owner";
+  const deadline = () => operationDeadline(key, cli, statusOnly);
+  const validUntil = deadline();
+  const keys = await operationReadiness(connection.db);
+  const { operations } = authCollections(connection.db);
+  const _id = tokenHash("auth-operation-v1:" + key.split(".")[2]);
+  const fingerprint = (secret: Buffer) => mac(secret, ["effect-v1", key, action, actor, ...parameters]);
+  const replay = (record: AuthOperation) => {
+    deadline();
+    const version = keys.find((candidate) => candidate.id === record.keyId);
+    if (!version || !(record.expiresAt instanceof Date) || record.expiresAt.getTime() <= Date.now()) throw new OperationError(503);
+    if (record.validUntil.getTime() !== validUntil.getTime() || !/^[a-f0-9]{64}$/.test(record.fingerprint)
+      || !timingSafeEqual(Buffer.from(record.fingerprint, "hex"), Buffer.from(fingerprint(version.key), "hex"))) throw new OperationError(409);
+    return { repeated: true as const };
+  };
+  const reconcile = async () => {
+    await checkPrincipal(connection, spec);
+    const confirmed = await operations.findOne({ _id }, { readConcern: { level: "majority" }, readPreference: "primary" });
+    if (!confirmed) throw new OperationError(503);
+    return replay(confirmed);
+  };
+  if (statusOnly) return reconcile();
+  let needsCheck = false;
+  try {
+    const result = await connection.client.withSession((session) => withDatabaseTransaction(session, async () => {
+      needsCheck = false;
+      deadline();
+      await checkPrincipal(connection, spec, session);
+      const existing = await operations.findOne({ _id }, transactionOperation(session));
+      if (existing) return replay(existing);
+      const createdAt = new Date();
+      try {
+        await operations.insertOne({
+          _id, keyId: keys[0].id, fingerprint: fingerprint(keys[0].key), createdAt, validUntil,
+          expiresAt: new Date(createdAt.getTime() + operationConfig.retentionSeconds * 1000),
+        }, transactionOperation(session));
+      } catch (error) {
+        needsCheck = error instanceof MongoServerError && error.code === 11000 && error.keyValue?._id === _id;
+        throw error;
+      }
+      await chargeOperation(spec, keys, session);
+      deadline();
+      const value = await work(session);
+      deadline();
+      needsCheck = true;
+      return { repeated: false as const, value };
+    }));
+    // Monitoring can be approximate. Never serialize unrelated transactions
+    // on a shared counter or turn a committed operation into an HTTP failure.
+    if (!result.repeated) void incrementLimit("operations:volume:" + action).then((volume) => {
+      if (volume % operationConfig.alertInterval === 0) console.warn("Authentication operation volume threshold", { action });
+    }).catch(() => console.warn("Authentication operation volume unavailable", { action }));
+    return result;
+  } catch (error) {
+    // Only the receipt's own unique-index conflict or a possibly committed
+    // transaction warrants reconciliation. Never run the business work here.
+    if (!needsCheck) throw error;
+    return reconcile();
+  }
 }
 
 export async function resetLimit(key: string): Promise<void> {

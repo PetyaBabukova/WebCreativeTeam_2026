@@ -7,6 +7,26 @@ export class AuthConfigurationError extends Error {
   constructor() { super("Authentication service is not configured"); }
 }
 
+export function operationKeys(env: Partial<NodeJS.ProcessEnv> = process.env) {
+  function read(id?: string, value?: string) {
+    if (!id || !/^[A-Za-z0-9_-]{1,32}$/.test(id) || !value || value.length !== 44) throw new AuthConfigurationError();
+    const key = Buffer.from(value, "base64");
+    if (key.length !== 32 || key.toString("base64") !== value
+      || [env.AUTH_OUTBOX_KEY, env.AUTH_OUTBOX_PREVIOUS_KEY].some((mail) => mail && key.equals(Buffer.from(mail, "base64")))) {
+      throw new AuthConfigurationError();
+    }
+    return { id, key };
+  }
+  const active = read(env.AUTH_OPERATION_KEY_ID, env.AUTH_OPERATION_KEY);
+  const keys = [active];
+  if (env.AUTH_OPERATION_PREVIOUS_KEY_ID !== undefined || env.AUTH_OPERATION_PREVIOUS_KEY !== undefined) {
+    const previous = read(env.AUTH_OPERATION_PREVIOUS_KEY_ID, env.AUTH_OPERATION_PREVIOUS_KEY);
+    if (previous.id === active.id || previous.key.equals(active.key)) throw new AuthConfigurationError();
+    keys.push(previous);
+  }
+  return keys;
+}
+
 function required(value: string | undefined): string {
   if (!value?.trim()) throw new AuthConfigurationError();
   return value.trim();

@@ -1,11 +1,11 @@
-name: Validate skeleton
+name: Validate WebCreativeTeam
 on: [push, pull_request]
 permissions:
   contents: read
 jobs:
   checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 35
     env:
       ONNXRUNTIME_NODE_INSTALL_CUDA: skip
     steps:
@@ -18,10 +18,60 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run lint
-      - run: npm run test:coverage
+      - run: npx --no-install vitest run --config vitest.frontend.config.ts --coverage
+      - name: Backend coverage with a disposable MongoDB replica set
+        shell: bash
+        env:
+          MONGO_PORT: 27017
+          MONGO_SET: wctCI
+        run: |
+          set -euo pipefail
+          host=$(node --import tsx -p "require('./lib/config.ts').appConfig.testHost")
+          # Publish only on runner loopback. Docker assigns a fresh host port.
+          container=$(docker run --rm -d -p "$host::$MONGO_PORT" mongo:7.0.24 \
+            --replSet "$MONGO_SET" --bind_ip_all --port "$MONGO_PORT" --oplogSize 64)
+          trap 'docker stop --time 10 "$container" >/dev/null' EXIT
+          address=$(docker port "$container" "$MONGO_PORT/tcp")
+          [[ "$address" == "$host:"* ]]
+          export MONGO_ADDRESS="$address"
+          node --import tsx --input-type=module <<"JS"
+          import { appConfig } from "./lib/config.ts";
+          import { MongoClient } from "mongodb";
+          import { setTimeout as delay } from "node:timers/promises";
+          const { MONGO_ADDRESS, MONGO_PORT, MONGO_SET } = process.env;
+          const client = new MongoClient("mongodb://" + MONGO_ADDRESS, {
+            directConnection: true, serverSelectionTimeoutMS: 30000,
+          });
+          try {
+            const admin = client.db("admin");
+            const member = appConfig.localHost + ":" + MONGO_PORT;
+            await admin.command({ replSetInitiate: { _id: MONGO_SET, members: [{ _id: 0, host: member }] } });
+            for (let i = 0; i < 100; i++) {
+              const status = await admin.command({ hello: 1 });
+              if (status.isWritablePrimary && status.setName === MONGO_SET && status.me === member) break;
+              if (i === 99) throw new Error("Test replica set did not elect the expected primary");
+              await delay(200);
+            }
+          } finally {
+            await client.close();
+          }
+          JS
+          # The member announces its container port. Keep the driver on the published port.
+          uri="mongodb://$address/?replicaSet=$MONGO_SET&directConnection=true"
+          REQUIRE_MONGODB_TESTS=true AUTH_TEST_MONGODB_URI="$uri" NEWSLETTER_TEST_MONGODB_URI="$uri" \
+            npx --no-install vitest run --config vitest.backend.config.ts --coverage \
+            --no-file-parallelism --retry=0 --testTimeout=60000 --hookTimeout=25000 \
+            --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/backend.json"
+          node --input-type=module <<"JS"
+          import { readFileSync } from "node:fs";
+          const report = JSON.parse(readFileSync(process.env.RUNNER_TEMP + "/backend.json", "utf8"));
+          if (!report.success || !report.numTotalTests || report.numPassedTests !== report.numTotalTests) {
+            throw new Error("Expected every backend test to run and pass");
+          }
+          JS
       - run: npm run build
       - run: npx playwright install --with-deps chromium
-      - run: npm run test:e2e
+      - run: npm run test:e2e -- --retries=0
       - uses: actions/upload-artifact@v4
         if: always()
         with:

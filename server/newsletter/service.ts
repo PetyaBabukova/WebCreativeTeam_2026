@@ -1,12 +1,11 @@
 import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes } from "node:crypto";
 import { domainToASCII } from "node:url";
-import nodemailer from "nodemailer";
 import { ObjectId, type ClientSession, type Db, type MongoClient } from "mongodb";
 import { appConfig, localizedPath, siteOrigin, type Locale } from "../../lib/config.js";
 import { authDatabaseConfig } from "../auth/config.js";
-import { authCollections, authConnection, type AuthConnection } from "../auth/db.js";
+import { authCollections, authConnection, transactionOperation, withDatabaseTransaction, type AuthConnection, type MailDelivery } from "../auth/db.js";
 import { tokenHash } from "../auth/security.js";
-import { isRecipientRejected, transportConfig } from "../auth/outbox.js";
+import { claimMail, deliverMail, startMailWorker, transportConfig } from "../auth/outbox.js";
 
 type Source = "footer" | "contact";
 type Subscription = {
@@ -23,11 +22,9 @@ type Pending = {
   lastMailAt: Date; resends: number; acceptedCount: number;
   acceptedOutboxIds?: ObjectId[]; uncertainDelivery?: boolean; smtpStartedAt?: Date;
 };
-type Outbox = {
-  _id: ObjectId; recordType: "outbox"; kind: "confirmation" | "resend" | "active-status";
-  ownerId: ObjectId; cycleId: string; encryptedPayload: string; keyId: string;
-  status: "pending" | "leased" | "sent"; attempts: number;
-  availableAt: Date; expiresAt: Date; leaseId?: string; leaseUntil?: Date;
+export type Outbox = MailDelivery & {
+  recordType: "outbox"; kind: "confirmation" | "resend" | "active-status";
+  ownerId: ObjectId; cycleId: string;
 };
 type Limit = { _id: string; recordType: "limit"; count: number; expiresAt: Date };
 const newsletterSchemaMarkerId = "__newsletter_schema__";
@@ -95,8 +92,8 @@ export async function newsletterConnection(): Promise<AuthConnection> {
   const connection = await authConnection();
   if (indexState.__wctNewsletterIndexes?.client !== connection.client) {
     const ready = Promise.all([
-      authCollections(connection.db).control.findOne({ _id: "singleton" }, { timeoutMS: appConfig.newsletter.newsletterDatabaseOperationTimeoutMilliseconds }),
-      connection.db.collection<NewsletterSchema>(appConfig.newsletter.collection).findOne({ _id: newsletterSchemaMarkerId }, { timeoutMS: appConfig.newsletter.newsletterDatabaseOperationTimeoutMilliseconds }),
+      authCollections(connection.db).control.findOne({ _id: "singleton" }, { maxTimeMS: appConfig.newsletter.newsletterDatabaseOperationTimeoutMilliseconds }),
+      connection.db.collection<NewsletterSchema>(appConfig.newsletter.collection).findOne({ _id: newsletterSchemaMarkerId }, { maxTimeMS: appConfig.newsletter.newsletterDatabaseOperationTimeoutMilliseconds }),
     ]).then(([authMarker, newsletterMarker]) => {
       if (authMarker?.schemaId !== "wct-auth-v1" || newsletterMarker?.schemaId !== "wct-newsletter-v2" || newsletterMarker.recordType !== "schema") {
         throw new Error("Newsletter database is not prepared");
@@ -133,8 +130,10 @@ function dateAfterYears(date: Date, years: number): Date {
 }
 
 async function databaseNow(db: Db): Promise<Date> {
-  const result = await db.command({ hello: 1 }, { timeoutMS: appConfig.newsletter.newsletterDatabaseOperationTimeoutMilliseconds });
-  return result.localTime instanceof Date ? result.localTime : new Date();
+  const signal = AbortSignal.timeout(appConfig.newsletter.newsletterDatabaseOperationTimeoutMilliseconds);
+  const { localTime } = await db.command({ hello: 1 }, { signal });
+  if (!(localTime instanceof Date) || !Number.isFinite(localTime.getTime())) throw new Error("Newsletter database clock unavailable");
+  return localTime;
 }
 
 function link(path: string, locale: Locale, token: string): string {
@@ -173,9 +172,9 @@ async function queueMail(db: Db, kind: Outbox["kind"], ownerId: ObjectId, payloa
   const config = configuration();
   await collections(db).outbox.insertOne({
     _id, recordType: "outbox", kind, ownerId, cycleId: ownerId.toHexString(), encryptedPayload: encrypt(payload, _id), keyId: config.keyId,
-    status: "pending", attempts: 0, availableAt: now,
+    status: "pending", deliveryVersion: 2, attempts: 0, availableAt: now,
     expiresAt: new Date(now.getTime() + appConfig.newsletter.outboxMilliseconds),
-  }, { session });
+  }, transactionOperation(session));
 }
 
 function confirmationMail(email: string, locale: Locale, confirmToken: string, cancelToken: string): MailPayload {
@@ -223,7 +222,7 @@ async function reserveShared(db: Db, key: string, limit: number, windowMilliseco
     recordType: "limit",
     count: { $cond: [{ $gt: ["$expiresAt", now] }, { $add: ["$count", 1] }, 1] },
     expiresAt: { $cond: [{ $gt: ["$expiresAt", now] }, "$expiresAt", until] },
-  } }], { upsert: true, returnDocument: "after", timeoutMS: appConfig.newsletter.newsletterDatabaseOperationTimeoutMilliseconds });
+  } }], { upsert: true, returnDocument: "after", maxTimeMS: appConfig.newsletter.newsletterDatabaseOperationTimeoutMilliseconds });
   return Boolean(entry && entry.count <= limit);
 }
 
@@ -253,12 +252,14 @@ async function reserveGlobal(db: Db): Promise<boolean> {
 
 async function finalizeSentMail(db: Db, entry: Outbox): Promise<void> {
   const { pending, outbox } = collections(db);
-  if (entry.kind !== "active-status") {
+  await db.client.withSession((session) => withDatabaseTransaction(session, async () => {
+    const removed = await outbox.deleteOne({ _id: entry._id, kind: entry.kind, recordType: "outbox", status: "sent", attemptId: entry.attemptId },
+      transactionOperation(session));
+    if (removed.deletedCount !== 1 || entry.kind === "active-status") return;
     await pending.updateOne({ _id: entry.ownerId, recordType: "pending", acceptedOutboxIds: { $ne: entry._id } }, {
       $addToSet: { acceptedOutboxIds: entry._id }, $inc: { acceptedCount: 1 }, $unset: { smtpStartedAt: "" },
-    });
-  }
-  await outbox.deleteOne({ _id: entry._id, recordType: "outbox", status: "sent" });
+    }, transactionOperation(session));
+  }));
 }
 
 export async function requestSubscription(email: string, locale: Locale, source: Source): Promise<RequestResult> {
@@ -271,15 +272,15 @@ export async function requestSubscription(email: string, locale: Locale, source:
     const session = client.startSession();
     let statusNoticeEvent: "queued" | "suppressed" | null = null;
     try {
-      await session.withTransaction(async () => {
+      await withDatabaseTransaction(session, async () => {
         statusNoticeEvent = null;
-        const active = await subscriptions.findOne({ email, recordType: "subscription", status: "approved" }, { session });
+        const active = await subscriptions.findOne({ email, recordType: "subscription", status: "approved" }, transactionOperation(session));
         if (active) {
           if (!active.statusNoticeAt || active.statusNoticeAt.getTime() + appConfig.newsletter.statusNoticeWaitMilliseconds <= now.getTime()) {
             const token = randomBytes(32).toString("base64url");
             const changed = await subscriptions.updateOne({ _id: active._id, recordType: "subscription", status: "approved", statusNoticeAt: active.statusNoticeAt ?? { $exists: false } }, {
               $set: { statusNoticeAt: now }, $push: { statusCancelTokens: { hash: tokenHash(token) } },
-            }, { session });
+            }, transactionOperation(session));
             if (changed.modifiedCount === 1) {
               await queueMail(db, "active-status", active._id, statusMail(email, active.locale, token), session, now);
               statusNoticeEvent = "queued";
@@ -289,11 +290,11 @@ export async function requestSubscription(email: string, locale: Locale, source:
           }
           return;
         }
-        const current = await pending.findOne({ email, recordType: "pending" }, { session });
+        const current = await pending.findOne({ email, recordType: "pending" }, transactionOperation(session));
         if (current && current.expiresAt > now) return;
         if (current) {
-          await pending.deleteOne({ _id: current._id, recordType: "pending", expiresAt: { $lte: now } }, { session });
-          await outbox.deleteMany({ recordType: "outbox", ownerId: current._id }, { session });
+          await pending.deleteOne({ _id: current._id, recordType: "pending", expiresAt: { $lte: now } }, transactionOperation(session));
+          await outbox.deleteMany({ recordType: "outbox", ownerId: current._id }, transactionOperation(session));
         }
         const confirmToken = randomBytes(32).toString("base64url");
         const cancelToken = randomBytes(32).toString("base64url");
@@ -303,9 +304,9 @@ export async function requestSubscription(email: string, locale: Locale, source:
           confirmHashes: [tokenHash(confirmToken)], cancelHashes: [tokenHash(cancelToken)],
           lastMailAt: now, resends: 0, acceptedCount: 0,
         };
-        await pending.insertOne(record, { session });
+        await pending.insertOne(record, transactionOperation(session));
         await queueMail(db, "confirmation", record._id, confirmationMail(email, locale, confirmToken, cancelToken), session, now);
-      }, { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" }, readPreference: "primary", timeoutMS: 10_000 });
+      });
       if (statusNoticeEvent) console.info(`Newsletter status-notice-${statusNoticeEvent}`);
     } finally { await session.endSession(); }
     return "accepted";
@@ -324,17 +325,17 @@ export async function resendConfirmation(email: string): Promise<RequestResult> 
     const { pending } = collections(db);
     const session = client.startSession();
     try {
-      await session.withTransaction(async () => {
-        const record = await pending.findOne({ email, recordType: "pending", expiresAt: { $gt: now } }, { session });
+      await withDatabaseTransaction(session, async () => {
+        const record = await pending.findOne({ email, recordType: "pending", expiresAt: { $gt: now } }, transactionOperation(session));
         if (!record || record.resends >= 2 || record.lastMailAt.getTime() + appConfig.newsletter.resendWaitMilliseconds > now.getTime()) return;
         const confirmToken = randomBytes(32).toString("base64url");
         const cancelToken = randomBytes(32).toString("base64url");
         const changed = await pending.updateOne({ _id: record._id, recordType: "pending", resends: record.resends, expiresAt: { $gt: now } }, {
           $inc: { resends: 1 }, $set: { lastMailAt: now },
           $push: { confirmHashes: tokenHash(confirmToken), cancelHashes: tokenHash(cancelToken) },
-        }, { session });
+        }, transactionOperation(session));
         if (changed.modifiedCount === 1) await queueMail(db, "resend", record._id, confirmationMail(email, record.locale, confirmToken, cancelToken), session, now);
-      }, { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" }, readPreference: "primary", timeoutMS: 10_000 });
+      });
     } finally { await session.endSession(); }
     return "accepted";
   } catch {
@@ -351,159 +352,117 @@ export async function decideSubscription(action: "confirm" | "decline", rawToken
     const hash = tokenHash(rawToken);
     const { subscriptions, pending, outbox } = collections(db);
     const session = client.startSession();
-    let done = false;
     try {
-      await session.withTransaction(async () => {
+      const done = await withDatabaseTransaction(session, async () => {
         if (action === "confirm") {
-          const request = await pending.findOne({ recordType: "pending", confirmHashes: hash, expiresAt: { $gt: now } }, { session });
-          if (!request) return;
-          const prior = await subscriptions.findOne({ recordType: "subscription", email: request.email }, { session });
+          const request = await pending.findOne({ recordType: "pending", confirmHashes: hash, expiresAt: { $gt: now } }, transactionOperation(session));
+          if (!request) return false;
+          const prior = await subscriptions.findOne({ recordType: "subscription", email: request.email }, transactionOperation(session));
           if (prior?.status === "approved") {
-            await pending.deleteOne({ _id: request._id, recordType: "pending" }, { session });
-            await outbox.deleteMany({ ownerId: request._id, recordType: "outbox" }, { session });
-            done = true;
-            return;
+            await pending.deleteOne({ _id: request._id, recordType: "pending" }, transactionOperation(session));
+            await outbox.deleteMany({ ownerId: request._id, recordType: "outbox" }, transactionOperation(session));
+            return true;
           }
           if (prior && prior.retainUntil && prior.retainUntil > now) {
             const changed = await subscriptions.updateOne({ _id: prior._id, recordType: "subscription", status: "unsubscribed", retainUntil: { $gt: now } }, {
               $set: { status: "approved", lastConfirmedAt: now, consentVersion: request.consentVersion, source: request.source, locale: request.locale, cancelHashes: request.cancelHashes, statusCancelTokens: [] },
               $unset: { unsubscribedAt: "", retainUntil: "", purgeAt: "", statusNoticeAt: "" },
-            }, { session });
+            }, transactionOperation(session));
             if (changed.modifiedCount !== 1) throw new Error("Newsletter transition changed");
           } else {
-            if (prior) await subscriptions.deleteOne({ _id: prior._id, recordType: "subscription", retainUntil: { $lte: now } }, { session });
+            if (prior) await subscriptions.deleteOne({ _id: prior._id, recordType: "subscription", retainUntil: { $lte: now } }, transactionOperation(session));
             await subscriptions.insertOne({
               _id: new ObjectId(), recordType: "subscription", email: request.email, status: "approved", firstApprovedAt: now, lastConfirmedAt: now,
               consentVersion: request.consentVersion, source: request.source, locale: request.locale, cancelHashes: request.cancelHashes,
-            }, { session });
+            }, transactionOperation(session));
           }
-          const removed = await pending.deleteOne({ _id: request._id, recordType: "pending", confirmHashes: hash, expiresAt: { $gt: now } }, { session });
+          const removed = await pending.deleteOne({ _id: request._id, recordType: "pending", confirmHashes: hash, expiresAt: { $gt: now } }, transactionOperation(session));
           if (removed.deletedCount !== 1) throw new Error("Newsletter confirmation changed");
-          await outbox.deleteMany({ ownerId: request._id, recordType: "outbox" }, { session });
-          done = true;
-          return;
+          await outbox.deleteMany({ ownerId: request._id, recordType: "outbox" }, transactionOperation(session));
+          return true;
         }
-        const request = await pending.findOne({ recordType: "pending", cancelHashes: hash, expiresAt: { $gt: now } }, { session });
+        const request = await pending.findOne({ recordType: "pending", cancelHashes: hash, expiresAt: { $gt: now } }, transactionOperation(session));
         if (request) {
-          const removed = await pending.deleteOne({ _id: request._id, recordType: "pending", cancelHashes: hash }, { session });
+          const removed = await pending.deleteOne({ _id: request._id, recordType: "pending", cancelHashes: hash }, transactionOperation(session));
           if (removed.deletedCount !== 1) throw new Error("Newsletter decline changed");
-          await outbox.deleteMany({ ownerId: request._id, recordType: "outbox" }, { session });
-          done = true;
-          return;
+          await outbox.deleteMany({ ownerId: request._id, recordType: "outbox" }, transactionOperation(session));
+          return true;
         }
         const validToken = { $or: [{ cancelHashes: hash }, { statusCancelTokens: { $elemMatch: { hash } } }] };
-        const active = await subscriptions.findOne({ recordType: "subscription", status: "approved", ...validToken }, { session });
-        if (!active) return;
+        const active = await subscriptions.findOne({ recordType: "subscription", status: "approved", ...validToken }, transactionOperation(session));
+        if (!active) return false;
         const retainUntil = dateAfterYears(now, appConfig.newsletter.unsubscribedYears);
         const changed = await subscriptions.updateOne({ _id: active._id, recordType: "subscription", status: "approved", ...validToken }, {
           $set: { status: "unsubscribed", unsubscribedAt: now, retainUntil, purgeAt: retainUntil, cancelHashes: [], statusCancelTokens: [] },
           $unset: { statusNoticeAt: "" },
-        }, { session });
+        }, transactionOperation(session));
         if (changed.modifiedCount !== 1) throw new Error("Newsletter unsubscribe changed");
-        await outbox.deleteMany({ ownerId: active._id, recordType: "outbox" }, { session });
-        done = true;
-      }, { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" }, readPreference: "primary", timeoutMS: 10_000 });
+        await outbox.deleteMany({ ownerId: active._id, recordType: "outbox" }, transactionOperation(session));
+        return true;
+      });
+      return done ? "done" : "invalid";
     } finally { await session.endSession(); }
-    return done ? "done" : "invalid";
   } catch {
     console.error("Newsletter decision unavailable");
     return "unavailable";
   }
 }
 
-export async function runNewsletterOutboxOnce(): Promise<boolean> {
+export async function newsletterMailValid(db: Db, entry: Outbox, session: ClientSession) {
+  const { subscriptions, pending } = collections(db);
+  if (entry.cycleId !== entry.ownerId.toHexString()) return false;
+  return Boolean(entry.kind === "active-status"
+    ? await subscriptions.findOne({ _id: entry.ownerId, recordType: "subscription", status: "approved" }, transactionOperation(session))
+    : await pending.findOne({ _id: entry.ownerId, recordType: "pending", expiresAt: { $gt: new Date() } }, transactionOperation(session)));
+}
+
+async function finishRefusedMail(db: Db, entry: Outbox) {
+  const { outbox, pending } = collections(db);
+  await db.client.withSession((session) => withDatabaseTransaction(session, async () => {
+    const removed = await outbox.deleteOne({ _id: entry._id, recordType: "outbox", status: "refused", attemptId: entry.attemptId },
+      transactionOperation(session));
+    if (removed.deletedCount !== 1 || entry.kind !== "confirmation") return;
+    if (!await outbox.findOne({ ownerId: entry.ownerId, recordType: "outbox" }, transactionOperation(session))) {
+      // Older workers persisted this flag on the owner, even after the job expired.
+      await pending.deleteOne({ _id: entry.ownerId, recordType: "pending", acceptedCount: 0, uncertainDelivery: { $ne: true } },
+        transactionOperation(session));
+    }
+  }));
+  console.error("Newsletter mail permanently failed");
+}
+
+export async function runNewsletterOutboxOnce(stop?: AbortSignal): Promise<boolean> {
   const { db } = await newsletterConnection();
-  const { outbox, pending, subscriptions } = collections(db);
+  const { outbox } = collections(db);
   const now = await databaseNow(db);
-  const sent = await outbox.findOne({ recordType: "outbox", status: "sent" });
-  if (sent) { await finalizeSentMail(db, sent); return true; }
-  const leaseId = randomBytes(16).toString("hex");
-  const entry = await outbox.findOneAndUpdate({
-    recordType: "outbox",
-    $or: [{ status: "pending" }, { status: "leased", leaseUntil: { $lte: now } }],
-    availableAt: { $lte: now }, expiresAt: { $gt: now },
-  }, { $set: { status: "leased", leaseId, leaseUntil: new Date(now.getTime() + 5 * 60_000) }, $inc: { attempts: 1 } }, { sort: { availableAt: 1 }, returnDocument: "after" });
-  if (!entry) return false;
-  const isStatus = entry.kind === "active-status";
-  const owner = isStatus
-    ? await subscriptions.findOne({ _id: entry.ownerId, recordType: "subscription", status: "approved" })
-    : await pending.findOne({ _id: entry.ownerId, recordType: "pending", expiresAt: { $gt: now } });
-  if (!owner) {
-    await outbox.deleteOne({ _id: entry._id, recordType: "outbox", status: "leased", leaseId });
+  const finished = await outbox.findOne({ recordType: "outbox", status: { $in: ["sent", "refused"] } });
+  if (finished) {
+    if (finished.status === "sent") await finalizeSentMail(db, finished);
+    else await finishRefusedMail(db, finished);
     return true;
   }
+  const entry = await claimMail(db, "newsletter", now, stop);
+  if (!entry || entry === "isolated") return Boolean(entry);
+  if (entry.kind === "auth") throw new Error("Invalid mail queue");
   if (!await reserveShared(db, "smtp-hour", appConfig.newsletter.globalHourlyLimit, 60 * 60 * 1000)) {
-    await outbox.updateOne({ _id: entry._id, recordType: "outbox", status: "leased", leaseId }, {
-      $set: { status: "pending", availableAt: new Date(now.getTime() + 5 * 60_000) },
-      $inc: { attempts: -1 }, $unset: { leaseId: "", leaseUntil: "" },
+    await outbox.updateOne({ _id: entry._id, recordType: "outbox", status: "leased", leaseId: entry.leaseId }, {
+      $set: { status: "pending", availableAt: new Date(now.getTime() + appConfig.auth.outboxLeaseSeconds * 1000) },
+      $unset: { leaseId: "", leaseUntil: "" },
     });
     return true;
   }
-  let accepted = false;
-  let smtpStarted = false;
-  let definitivelyRejected = false;
-  try {
-    const payload = decrypt(entry);
-    const config = transportConfig();
-    if (config) {
-      const transport = nodemailer.createTransport(config);
-      try {
-        if (!isStatus) await pending.updateOne({ _id: entry.ownerId, recordType: "pending", expiresAt: { $gt: now } }, { $set: { smtpStartedAt: now } });
-        smtpStarted = true;
-        const result = await transport.sendMail({ from: config.from, to: payload.to, subject: payload.subject, text: payload.text, headers: { "Auto-Submitted": "auto-generated" } });
-        if (!result.accepted?.some((value) => typeof value === "string" && value.toLowerCase() === payload.to)) {
-          definitivelyRejected = true;
-          throw new Error("Newsletter recipient rejected");
-        }
-      } finally { transport.close(); }
-    } else testMailbox.push(payload);
-    accepted = true;
-    const marked = await outbox.updateOne({ _id: entry._id, recordType: "outbox", status: "leased", leaseId }, { $set: { status: "sent" }, $unset: { leaseId: "", leaseUntil: "" } });
-    if (marked.modifiedCount !== 1) throw new Error("Newsletter lease changed");
-    await finalizeSentMail(db, entry);
-  } catch (error) {
-    if (accepted) {
-      console.error("Newsletter mail sent but finalization failed");
-      return true;
-    }
-    if (isRecipientRejected(error)) definitivelyRejected = true;
-    if (!isStatus && smtpStarted) {
-      await pending.updateOne({ _id: entry.ownerId, recordType: "pending" }, definitivelyRejected
-        ? { $unset: { smtpStartedAt: "" } }
-        : { $set: { uncertainDelivery: true } });
-    }
-    if (definitivelyRejected || entry.attempts >= 5) {
-      await outbox.deleteOne({ _id: entry._id, recordType: "outbox", status: "leased", leaseId });
-      if (!isStatus && entry.kind === "confirmation") {
-        const current = await pending.findOne({ _id: entry.ownerId, recordType: "pending" });
-        if (current && current.acceptedCount === 0 && !current.uncertainDelivery
-          && await outbox.countDocuments({ ownerId: entry.ownerId, recordType: "outbox" }) === 0) {
-          await pending.deleteOne({ _id: entry.ownerId, recordType: "pending", acceptedCount: 0, uncertainDelivery: { $ne: true } });
-        }
-      }
-      console.error("Newsletter mail permanently failed");
-    } else {
-      await outbox.updateOne({ _id: entry._id, recordType: "outbox", status: "leased", leaseId }, {
-        $set: { status: "pending", availableAt: new Date(now.getTime() + Math.min(60_000 * 2 ** entry.attempts, 3_600_000)) },
-        $unset: { leaseId: "", leaseUntil: "" },
-      });
-    }
-  }
+  const outcome = await deliverMail(db, entry, (session) => newsletterMailValid(db, entry, session),
+    () => decrypt(entry), testMailbox);
+  if (outcome?.status === "sent") await finalizeSentMail(db, { ...entry, ...outcome });
+  if (outcome?.status === "refused") await finishRefusedMail(db, { ...entry, ...outcome });
   return true;
 }
 
-export function startNewsletterWorker(): () => void {
+export function startNewsletterWorker() {
   if (!process.env.AUTH_MONGODB_URI) return () => {};
   try { configuration(); }
   catch { console.error("Newsletter worker configuration unavailable"); return () => {}; }
-  let running = false;
-  const timer = setInterval(() => {
-    if (running) return;
-    running = true;
-    void runNewsletterOutboxOnce().catch(() => console.error("Newsletter worker unavailable")).finally(() => { running = false; });
-  }, appConfig.newsletter.workerPollMilliseconds);
-  timer.unref();
-  return () => clearInterval(timer);
+  return startMailWorker(appConfig.newsletter.workerPollMilliseconds, runNewsletterOutboxOnce, "Newsletter worker unavailable");
 }
 
 export function drainNewsletterTestMailbox(): MailPayload[] {

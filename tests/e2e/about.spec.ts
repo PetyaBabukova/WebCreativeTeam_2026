@@ -418,8 +418,13 @@ test("the menu pauses the hero particles and the pause control stays only while 
 
 // Scrolls to a share of the hero's sticky travel (0 = top, 1 = end of the exit).
 async function scrollHero(page: Page, progress: number) {
-  // A fragment load realigns once fonts are ready; let that happen before taking over the scroll.
-  await page.evaluate(() => document.fonts.ready);
+  // Wait for hydration to expand the sticky stage and for the fragment's
+  // post-font alignment frame before taking over the scroll.
+  await expect(root(page)).toHaveAttribute("data-about-layout", "");
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  });
   await page.evaluate((share) => {
     const hero = document.querySelector<HTMLElement>(".about-hero")!;
     const stage = hero.querySelector<HTMLElement>(".about-hero__stage")!;

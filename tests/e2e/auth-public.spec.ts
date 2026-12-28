@@ -1,4 +1,41 @@
 import { expect, test } from "@playwright/test";
+import { appConfig } from "../../lib/config";
+
+test("a second submit after a reset connection failure keeps the original attempt", async ({ page }) => {
+  const { auth, paths } = appConfig;
+  const submissions: { key?: string; context?: string }[] = [];
+  await page.route(paths.authApi + auth.operations.paths.forgot, async (route) => {
+    const headers = route.request().headers();
+    submissions.push({ key: headers[auth.operations.keyHeader.toLowerCase()], context: headers[auth.operations.contextHeader.toLowerCase()] });
+    if (submissions.length === 1) await route.abort("connectionreset");
+    else await route.fulfill({ json: { ok: true } });
+  });
+  await page.goto("/users/login");
+  await page.getByRole("link", { name: "Забравена парола?" }).click();
+  // Both screens have an email field. Wait for the client-side navigation
+  // before filling it so the login form cannot consume the first submit.
+  await expect(page.getByRole("heading", { name: "Забравена парола?" })).toBeVisible();
+  const form = page.locator("main form");
+  await expect(form.getByRole("button", { name: "Изпрати линк" })).toBeVisible();
+  await form.getByLabel("Имейл").fill("visitor@example.test");
+  const button = form.getByRole("button");
+  const clock = page.waitForResponse((response) =>
+    response.request().method() === "HEAD" && new URL(response.url()).pathname === paths.authApi + "/status");
+  await button.click();
+  const time = await clock;
+  expect(time.headers()["cache-control"]).toContain("no-store");
+  await expect(page.locator("main .form-message[role=alert]")).toBeVisible();
+  expect(submissions).toHaveLength(1);
+  const serverTime = time.headers()[auth.operations.timeHeader.toLowerCase()];
+  expect(serverTime).toMatch(/^\d{10}$/);
+  expect(submissions[0].key).toBeTruthy();
+  expect(submissions[0].key?.split(".")[1]).toBe(serverTime);
+  expect(submissions[0].context).toBeTruthy();
+  await button.click();
+  await expect.poll(() => submissions.length).toBe(2);
+  expect(submissions[1]).toEqual(submissions[0]);
+  await expect(page.getByText("Ако адресът е регистриран, ще получите линк за възстановяване.", { exact: true })).toBeVisible();
+});
 
 test("anonymous visitors see a compact sign-in form and cannot open private pages", async ({ page }) => {
   const response = await page.goto("/users/login");

@@ -1,14 +1,14 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { ObjectId } from "mongodb";
 import { renderToStaticMarkup } from "react-dom/server";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { cleanHtml } from "@/server/blog/service";
 import { BlogIndex, BlogDetail } from "@/components/BlogContent";
 import BlogAdminScreen from "@/components/BlogAdminScreen";
 import { BlogDetailAdminActions } from "@/components/BlogMotion";
 import { appConfig, blogHexColor, blogHighlightColor, blogLinkUrl, blogTextColor } from "@/lib/config";
-import { blogEditorReturnUrl } from "@/lib/routing";
+import { blogArticleUrl, blogEditorReturnUrl } from "@/lib/routing";
 import type { Article } from "@/server/blog/service";
 
 function sampleArticle(n: number): Article {
@@ -102,6 +102,401 @@ describe("public blog layout", () => {
       expect(request.mock.calls.filter(([url]) => url.endsWith("/csrf"))).toHaveLength(2);
       unmount();
     } finally { confirm.mockRestore(); vi.unstubAllGlobals(); }
+  });
+});
+
+describe("blog upload feedback", () => {
+  const limits = appConfig.blog;
+  const image = (size = 3) => new File([new Uint8Array(size)], "picture.png", { type: "image/png" });
+  const choose = (input: HTMLElement, file: File) => fireEvent.change(input, { target: { files: [file] } });
+  const submit = async () => { await act(async () => { fireEvent.submit(screen.getByLabelText(/^(Title|Заглавие)$/).closest("form")!); }); };
+  async function editor(locale: "bg" | "en", write: (body: FormData) => Promise<Response>) {
+    vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+    const row = { ...sampleArticle(3), _id: new ObjectId().toHexString() };
+    const requests = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method) return write(init.body as FormData);
+      if (url.endsWith("/csrf")) return Response.json({ csrf: "renewed" });
+      return Response.json(url.endsWith("/admin") ? { articles: [row] } : { article: row });
+    });
+    vi.stubGlobal("fetch", requests);
+    const { container, unmount } = render(<BlogAdminScreen locale={locale} base={appConfig.paths.admin} csrf="initial" />);
+    await waitFor(() => expect(container.querySelector(".ql-image")).toBeInTheDocument());
+    return { container, unmount, requests };
+  }
+
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+  it.each(["en", "bg"] as const)("keeps text and clears a rejected replacement and stale file in %s", async (locale) => {
+    const submitted: FormData[] = [];
+    await editor(locale, async (body) => { submitted.push(body); return new Response(null, { status: 409 }); });
+    const main = screen.getByLabelText(/^(Main image|Основно изображение)$/);
+    const thumb = screen.getByLabelText(/^(Thumbnail|Миниатюра)/, { selector: 'input[type="file"]' });
+    const title = screen.getByLabelText(/^(Title|Заглавие)$/);
+    fireEvent.change(title, { target: { value: "Запазен текст" } });
+    choose(thumb, image());
+    choose(main, image(limits.maxFileBytes));
+    expect(screen.queryByRole("alert")).toBeNull();
+    const large = image(limits.maxFileBytes + 1);
+    for (const input of [main, thumb]) {
+      choose(input, large);
+      expect(screen.getByRole("alert")).toHaveTextContent(locale === "bg" ? "8,39 MB" : "8.39 MB");
+      expect(input).toHaveFocus();
+      expect(input).toHaveAttribute("aria-describedby", screen.getByRole("alert").id);
+      expect(input).toHaveValue("");
+      expect(title).toHaveValue("Запазен текст");
+      await submit();
+      expect(submitted.at(-1)?.has(input === main ? "hero" : "thumbnail")).toBe(false);
+      if (input === main) expect(submitted[0].has("thumbnail")).toBe(true);
+      choose(input, image());
+      expect(screen.queryByRole("alert")).toBeNull();
+    }
+    await submit();
+    expect(submitted.at(-1)?.get("hero")).toBeInstanceOf(File);
+    expect(title).toHaveValue("Запазен текст");
+    expect(screen.getByRole("alert")).toHaveTextContent(locale === "bg" ? "списъка със статии" : "article list");
+  });
+
+  it.each(["bg", "en"] as const)("maps only approved server responses to localized messages in %s", async (locale) => {
+    let next: Response | null = null;
+    await editor(locale, async () => { if (!next) throw new TypeError("disconnected"); return next; });
+    const cases = [
+      [413, "file_too_large", "8 MiB", "8 MiB"],
+      [413, "processed_too_large", "След обработка", "processed image"],
+      [413, "image_too_many_pixels", "24 мегапиксела", "24 megapixels"],
+      [413, "too_many_images", "20 снимки", "20 images"],
+      [413, "form_too_large", "20 MiB", "20 MiB"],
+      [413, "field_too_large", "200 KiB", "200 KiB"],
+      [413, "unknown", "отказа", "rejected"],
+      [400, "invalid_image", "статична", "still JPEG"],
+      [400, "translation_files", "За превода", "translation"],
+      [400, "file_too_large", "Проверете", "Check the fields"],
+      [415, "", "Проверете", "Check the fields"],
+      [408, "", "потвърдим", "confirm"],
+      [401, "", "Сесията е изтекла", "session expired"],
+      [500, "", "Записът не успя", "Save failed"],
+    ] as const;
+    for (const [status, code, bg, en] of cases) {
+      next = Response.json({ code, error: "private details" }, { status });
+      await submit();
+      const alert = screen.getByRole("alert");
+      expect(alert).toHaveTextContent(locale === "bg" ? bg : en);
+      expect(alert).not.toHaveTextContent("private details");
+    }
+    next = new Response("<html>Proxy</html>", { status: 413 });
+    await submit();
+    expect(screen.getByRole("alert")).toHaveTextContent(locale === "bg" ? "отказа" : "rejected");
+    next = null;
+    await submit();
+    expect(screen.getByRole("alert")).toHaveTextContent(locale === "bg" ? "потвърдим" : "confirm");
+    expect(screen.getByRole("button", { name: locale === "bg" ? "Запази" : "Save" })).toHaveFocus();
+  });
+
+  it("keeps the draft when the session expires during refresh and does not retry the write", async () => {
+    const { requests } = await editor("en", async () => new Response(null, { status: 403 }));
+    const title = screen.getByLabelText("Title");
+    fireEvent.change(title, { target: { value: "Keep me" } });
+    requests.mockResolvedValueOnce(new Response(null, { status: 403 })).mockResolvedValueOnce(new Response(null, { status: 401 }));
+    await submit();
+    expect(screen.getByRole("alert")).toHaveTextContent("session expired");
+    expect(title).toHaveValue("Keep me");
+    expect(requests.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    expect(requests.mock.calls.at(-1)?.[0]).toBe(appConfig.paths.authApi + "/csrf");
+  });
+
+  it("reuses the create key across a single 403 refresh and a manual retry", async () => {
+    const payloads: FormData[] = [];
+    const { requests } = await editor("en", async (body) => {
+      payloads.push(body);
+      return new Response(null, { status: payloads.length === 1 ? 403 : 409 });
+    });
+    const form = screen.getByLabelText("Title").closest("form")!;
+    await act(async () => { fireEvent.submit(form); fireEvent.submit(form); });
+    expect(payloads).toHaveLength(2);
+    expect(payloads[0]).toBe(payloads[1]);
+    expect(new Headers(requests.mock.calls.at(-1)?.[1]?.headers).get("x-csrf-token")).toBe("renewed");
+    await submit();
+    expect(new Set(payloads.map((body) => body.get("createKey"))).size).toBe(1);
+    fireEvent.click(screen.getByRole("button", { name: "New article" }));
+    await submit();
+    expect(payloads[3].get("createKey")).not.toBe(payloads[0].get("createKey"));
+  });
+
+  it.each(["bg", "en"] as const)("retries cleanup once and reports pending, complete and failed results in %s", async (locale) => {
+    const row = { ...sampleArticle(8), _id: new ObjectId().toHexString(), pendingImageCleanup: ["pending"], cleanupStuck: true };
+    const results = [403, 202, 200, 503];
+    vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.endsWith("/cleanup")) return new Response(null, { status: results.shift() });
+      if (url.endsWith("/csrf")) return Response.json({ csrf: "renewed" });
+      return Response.json({ articles: [row] });
+    }));
+    render(<BlogAdminScreen locale={locale} base={appConfig.paths.admin} csrf="initial" />);
+    const retry = await screen.findByRole("button", { name: /Retry cleanup|Повтори почистването/ });
+    await act(async () => { fireEvent.click(retry); });
+    expect(screen.getByRole("status")).toHaveTextContent(/still running|продължава/);
+    await act(async () => { fireEvent.click(retry); });
+    expect(screen.getByRole("status")).toHaveTextContent(/deleted|изтрити/);
+    await act(async () => { fireEvent.click(retry); });
+    expect(screen.getByRole("alert")).toHaveTextContent(/Retry failed|не успя/);
+    expect(results).toHaveLength(0);
+  });
+
+  it("saves the existing version, all changed fields and no Bulgarian uploads with a translation", async () => {
+    const submissions: FormData[] = [];
+    await editor("en", async (body) => { submissions.push(body); return new Response(null, { status: 409 }); });
+    choose(screen.getByLabelText("Main image"), image());
+    fireEvent.click(screen.getByRole("button", { name: /Translate Статия/ }));
+    await screen.findByText("English translation");
+    expect(screen.queryByLabelText("Main image")).toBeNull();
+    for (const label of ["Title", "Subtitle", "Category", "SEO title", "SEO description", "Main image alt", "Thumbnail alt"]) {
+      fireEvent.change(screen.getByLabelText(label), { target: { value: "Updated " + label } });
+    }
+    await submit();
+    expect(Object.fromEntries(submissions[0])).toMatchObject({ title: "Updated Title", subtitle: "Updated Subtitle",
+      category: "Updated Category", seoTitle: "Updated SEO title", seoDescription: "Updated SEO description",
+      heroAlt: "Updated Main image alt", thumbnailAlt: "Updated Thumbnail alt", locale: "en", version: "1" });
+    expect(submissions[0].has("hero")).toBe(false);
+    expect(screen.getByRole("alert")).toHaveTextContent("Copy your changes");
+    expect(screen.getByLabelText("Title")).toHaveValue("Updated Title");
+  });
+
+  it("blocks an unavailable edit target without silently creating an article", async () => {
+    vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => url.endsWith("/admin") ? Response.json({ articles: [] }) : new Response(null, { status: 404 })));
+    const { container } = render(<BlogAdminScreen locale="en" base={appConfig.paths.admin} csrf="initial" editId={new ObjectId().toHexString()} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("could not load");
+    expect(container.querySelector("form")).toBeNull();
+  });
+
+  it("counts normalized UTF-8 bytes and only the active images in the final HTML", async () => {
+    const { default: Quill } = await import("quill");
+    const payloads: FormData[] = [];
+    const { container, unmount } = await editor("en", async (body) => { payloads.push(body); return new Response(null, { status: 409 }); });
+    const quill = Quill.find(container.querySelector(".ql-container")!) as InstanceType<typeof Quill>;
+    const toolbar = container.querySelector<HTMLButtonElement>(".ql-image")!;
+    const original = window.URL;
+    let counter = 0, selection = image();
+    const revoke = vi.fn();
+    class PreviewURL extends original {
+      static createObjectURL() { return "blob:local-" + counter++; }
+      static revokeObjectURL = revoke;
+    }
+    vi.stubGlobal("URL", PreviewURL);
+    vi.spyOn(window, "prompt").mockReturnValue("description");
+    vi.spyOn(quill, "getSelection").mockReturnValue({ index: 0, length: 0 });
+    vi.spyOn(HTMLInputElement.prototype, "click").mockImplementation(function (this: HTMLInputElement) { choose(this, selection); });
+    const add = () => fireEvent.click(toolbar);
+    selection = image(limits.maxFileBytes + 1);
+    add();
+    expect(screen.getByRole("alert")).toHaveTextContent("8 MiB");
+    expect(toolbar).toHaveFocus();
+    expect(counter).toBe(0);
+    selection = image();
+    for (let i = 0; i < limits.maxImages + 1; i++) add();
+    await submit();
+    expect(screen.getByRole("alert")).toHaveTextContent("20 images");
+    expect(payloads).toHaveLength(0);
+    await act(async () => { quill.deleteText(1, limits.maxImages, "user"); });
+    await submit();
+    expect(payloads[0].get("html")).toContain('src="pending:inline-0"');
+    expect(payloads[0].get("html")).not.toContain("blob:");
+    expect(payloads[0].getAll("inline-0")).toHaveLength(1);
+    expect(payloads[0].has("inline-1")).toBe(false);
+    expect(revoke).not.toHaveBeenCalled();
+    await act(async () => { quill.insertEmbed(0, "image", "blob:local-20", "user"); });
+    await submit();
+    expect(payloads[1].getAll("inline-0")).toHaveLength(1);
+    expect(String(payloads[1].get("html")).match(/pending:inline-0/g)).toHaveLength(2);
+    choose(screen.getByLabelText("Main image"), image(limits.maxFileBytes));
+    choose(screen.getByLabelText(/^Thumbnail/, { selector: 'input[type="file"]' }), image(limits.maxFileBytes));
+    selection = image(limits.maxTotalBytes - limits.maxFileBytes * 2);
+    add();
+    await submit();
+    expect(screen.getByRole("alert")).toHaveTextContent("20 MiB");
+    expect(payloads).toHaveLength(2);
+    await act(async () => { quill.setText("я".repeat(limits.maxHtmlBytes / 2)); });
+    await submit();
+    expect(screen.getByRole("alert")).toHaveTextContent("200 KiB");
+    unmount();
+    expect(revoke).toHaveBeenCalledTimes(counter);
+  }, 15000);
+
+  // Navigation is not implemented in jsdom: record it on a window whose location only captures the call.
+  function captureNavigation() {
+    const assign = vi.fn();
+    const { href, origin, protocol, host, hostname, port, pathname, search, hash } = window.location;
+    vi.stubGlobal("window", Object.create(window, {
+      location: { value: { assign, href, origin, protocol, host, hostname, port, pathname, search, hash } },
+      IntersectionObserver: { value: globalThis.IntersectionObserver },
+    }));
+    return assign;
+  }
+
+  it("leaves the editor only after the server confirms the saved article", async () => {
+    const answers = [Response.json({ code: "file_too_large" }, { status: 413 }), Response.json({ article: null }), Response.json({ article: { slug: "saved-article" } }, { status: 201 })];
+    const sent: FormData[] = [];
+    const { unmount } = await editor("bg", async (body) => { sent.push(body); return answers.shift()!; });
+    fireEvent.change(screen.getByLabelText("Заглавие"), { target: { value: "Запазен текст" } });
+    await submit();
+    expect(screen.getByRole("alert")).toHaveTextContent("8 MiB");
+    // A success status without the saved article does not prove the write: stay and say so.
+    await submit();
+    expect(screen.getByRole("alert")).toHaveTextContent("потвърдим");
+    expect(screen.getByLabelText("Заглавие")).toHaveValue("Запазен текст");
+    const assign = captureNavigation();
+    await submit();
+    expect(assign).toHaveBeenCalledExactlyOnceWith(blogArticleUrl("saved-article", "bg"));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "Записване…" })).toBeDisabled();
+    expect(new Set(sent.map((body) => body.get("createKey"))).size).toBe(1);
+    unmount();
+  });
+
+  it("retains a changed draft on a create conflict after a lost response", async () => {
+    const attempts: FormData[] = [];
+    const { unmount } = await editor("en", async (body) => {
+      attempts.push(body);
+      if (attempts.length === 1) throw new TypeError("Connection closed");
+      return new Response(null, { status: 409 });
+    });
+    const assign = captureNavigation();
+    const title = screen.getByLabelText("Title");
+    fireEvent.change(title, { target: { value: "Original" } });
+    await submit();
+    expect(screen.getByRole("alert")).toHaveTextContent("could not confirm");
+    fireEvent.change(title, { target: { value: "My later edit" } });
+    await submit();
+    expect(attempts.map((body) => body.get("title"))).toEqual(["Original", "My later edit"]);
+    expect(attempts[1].get("createKey")).toBe(attempts[0].get("createKey"));
+    expect(screen.getByRole("alert")).toHaveTextContent("check the article list in another tab");
+    expect(title).toHaveValue("My later edit");
+    expect(screen.getByRole("button", { name: "Save" })).toHaveFocus();
+    expect(assign).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  it("returns from the editor without sending the article", async () => {
+    const { requests, unmount } = await editor("en", async () => { throw new Error("No save expected"); });
+    const assign = captureNavigation();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel article editing" }));
+    expect(assign).toHaveBeenCalledExactlyOnceWith(blogEditorReturnUrl(null, false, "bg", "en"));
+    expect(requests.mock.calls.every(([, init]) => !init?.method)).toBe(true);
+    unmount();
+  });
+
+  it.each(["bg", "en"] as const)("reports list, address and missing translation failures without opening an editor in %s", async (locale) => {
+    vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+    const row = { ...sampleArticle(4), _id: new ObjectId().toHexString() };
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 500 })));
+    const failed = render(<BlogAdminScreen locale={locale} base={appConfig.paths.admin} csrf="initial" />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(locale === "bg" ? "Статиите не се заредиха." : "Articles could not load.");
+    failed.unmount();
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json(url.endsWith("/admin") ? { articles: [row] } : { article: row })));
+    const invalid = render(<BlogAdminScreen locale={locale} base={appConfig.paths.admin} csrf="initial" invalidEdit />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(locale === "bg" ? "Невалиден адрес на статия." : "Invalid article address.");
+    expect(invalid.container.querySelector("form")).toBeNull();
+    invalid.unmount();
+    // An English edit link for an article without a translation must not open an empty translation form.
+    const missing = render(<BlogAdminScreen locale="en" base={appConfig.paths.admin} csrf="initial" editId={row._id} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Article or translation could not load.");
+    expect(missing.container.querySelector("form")).toBeNull();
+  });
+
+  it("drops pasted embedded images and file-only clipboard data and inserts no image without alt text", async () => {
+    const { default: Quill } = await import("quill");
+    const originalBounds = Range.prototype.getBoundingClientRect;
+    Range.prototype.getBoundingClientRect = () => ({ top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 } as DOMRect);
+    onTestFinished(() => { Range.prototype.getBoundingClientRect = originalBounds; });
+    const { container } = await editor("en", async () => new Response(null, { status: 409 }));
+    const quill = Quill.find(container.querySelector(".ql-container")!) as InstanceType<typeof Quill>;
+    vi.spyOn(quill, "getSelection").mockReturnValue({ index: 0, length: 0 });
+    const paste = (data?: { html?: string; plain?: string; files?: File[] }) => {
+      const event = new Event("paste", { bubbles: true, cancelable: true });
+      if (data) Object.defineProperty(event, "clipboardData", { value: {
+        getData: (type: string) => type === "text/html" ? data.html ?? "" : type === "text/plain" ? data.plain ?? "" : "",
+        files: data.files ?? [],
+      } });
+      quill.root.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    expect(paste({ html: '<p>Text <img src="data:image/png;base64,AAAA"></p>', plain: "Kept" })).toBe(true);
+    expect(quill.getText()).toBe("Kept\n");
+    expect(quill.root.querySelector("img")).toBeNull();
+    expect(paste({ html: "<img src='data:image/png;base64,AAAA'>" })).toBe(true);
+    expect(paste({ files: [image()] })).toBe(true);
+    paste();
+    expect(quill.getText()).toBe("Kept\n");
+    expect(quill.root.querySelector("img")).toBeNull();
+    const prompt = vi.spyOn(window, "prompt").mockReturnValue("   ");
+    vi.spyOn(HTMLInputElement.prototype, "click").mockImplementation(function (this: HTMLInputElement) { choose(this, image()); });
+    fireEvent.click(container.querySelector(".ql-image")!);
+    expect(prompt).toHaveBeenCalledOnce();
+    expect(quill.root.querySelector("img")).toBeNull();
+  });
+
+  it("edits, removes, cancels and inserts links from the cursor position", async () => {
+    const { default: Quill } = await import("quill");
+    const originalBounds = Range.prototype.getBoundingClientRect;
+    Range.prototype.getBoundingClientRect = () => ({ top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 } as DOMRect);
+    try {
+      const { container } = await editor("en", async () => new Response(null, { status: 409 }));
+      const quill = Quill.find(container.querySelector(".ql-container")!) as InstanceType<typeof Quill>;
+      const linkButton = container.querySelector<HTMLButtonElement>(".ql-link")!;
+      const links = () => quill.getContents().ops.filter((op) => op.attributes?.link).map((op) => [op.insert, op.attributes!.link]);
+      await act(async () => { quill.setContents([{ insert: "Go here", attributes: { link: "/contacts" } }, { insert: " tail\n" }], "silent"); });
+      // A cursor right after a link edits the whole link, not a new empty one.
+      await act(async () => { quill.setSelection(7, 0, "silent"); fireEvent.click(linkButton); });
+      expect(screen.getByLabelText("Link address")).toHaveValue("/contacts");
+      expect(screen.queryByLabelText("Link text")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Remove link" }));
+      expect(links()).toEqual([]);
+      expect(screen.queryByLabelText("Link address")).toBeNull();
+      await act(async () => { quill.setSelection(quill.getLength() - 1, 0, "silent"); fireEvent.click(linkButton); });
+      const address = screen.getByLabelText("Link address");
+      fireEvent.change(address, { target: { value: "/faq" } });
+      fireEvent.click(screen.getByRole("button", { name: "Apply link" }));
+      expect(screen.getByRole("alert")).toHaveTextContent("Enter link text.");
+      fireEvent.change(screen.getByLabelText("Link text"), { target: { value: " FAQ " } });
+      fireEvent.keyDown(address, { key: "a" });
+      expect(links()).toEqual([]);
+      fireEvent.keyDown(address, { key: "Enter" });
+      expect(links()).toEqual([["FAQ", "/faq"]]);
+      await act(async () => { quill.setSelection(0, 2, "silent"); fireEvent.click(linkButton); });
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(screen.queryByLabelText("Link address")).toBeNull();
+      expect(links()).toEqual([["FAQ", "/faq"]]);
+    } finally { Range.prototype.getBoundingClientRect = originalBounds; }
+  });
+
+  it("explains each failed deletion and warns before discarding an open edit", async () => {
+    const row = { ...sampleArticle(9), _id: new ObjectId().toHexString() };
+    const deletes = [401, 403, 403, 500, 409];
+    let listCalls = 0;
+    vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+    const request = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === "DELETE") return new Response(null, { status: deletes.shift() });
+      if (url.endsWith("/csrf")) return Response.json({ csrf: "renewed" });
+      if (url.endsWith("/admin")) return ++listCalls > 1 ? new Response(null, { status: 503 }) : Response.json({ articles: [row] });
+      return Response.json({ article: row });
+    });
+    vi.stubGlobal("fetch", request);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    render(<BlogAdminScreen locale="en" base={appConfig.paths.admin} csrf="initial" />);
+    const remove = await screen.findByRole("button", { name: "Delete Статия 9" });
+    fireEvent.click(remove);
+    expect(confirm.mock.calls[0][0]).not.toContain("Unsaved changes");
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Edit Статия 9" })); });
+    await screen.findByRole("heading", { name: "Edit" });
+    fireEvent.click(remove);
+    expect(confirm.mock.calls[1][0]).toContain("Unsaved changes");
+    expect(request.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
+    confirm.mockReturnValue(true);
+    for (const message of ["Your session expired.", "Access denied.", "Delete failed.", "Reload the page."]) {
+      await act(async () => { fireEvent.click(remove); });
+      expect(screen.getByRole("alert")).toHaveTextContent(message);
+    }
+    expect(deletes).toHaveLength(0);
+    expect(screen.getByLabelText("Title")).toHaveValue(row.locales.bg.title);
   });
 });
 

@@ -1,16 +1,38 @@
 import { randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { MongoClient, ObjectId, type Db } from "mongodb";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { MongoClient, MongoServerError, ObjectId, type CommandStartedEvent, type Db } from "mongodb";
 import { appConfig } from "../../lib/config.js";
 import {
   assertAdminCount, authCollections, createAuthIndexes, ensureAdminControl, transitionAdminStatus,
-  type AdminUser, type AuthSession,
+  transactionOperation, withDatabaseTransaction, type AdminUser, type AuthSession,
 } from "../../server/auth/db.js";
-import { authCookieConfig, authDatabaseConfig, authPublicOrigin, authTrustedProxies } from "../../server/auth/config.js";
+import { authCookieConfig, authDatabaseConfig, authPublicOrigin, authTrustedProxies, operationKeys } from "../../server/auth/config.js";
 import { clientIpBucket, hasRecentReauth, isSessionCurrent } from "../../server/auth/security.js";
 
 describe("authentication configuration", () => {
+  it("requires independent operation keys and rejects partial, noncanonical or ambiguous rotations", () => {
+    const active = randomBytes(32).toString("base64");
+    const previous = randomBytes(32).toString("base64");
+    const base = { AUTH_OPERATION_KEY: active, AUTH_OPERATION_KEY_ID: "a" };
+    const rotation = { ...base, AUTH_OPERATION_PREVIOUS_KEY: previous, AUTH_OPERATION_PREVIOUS_KEY_ID: "b" };
+    expect(operationKeys(rotation).map(({ id }) => id)).toEqual(["a", "b"]);
+    for (const invalid of [{}, { ...base, AUTH_OPERATION_KEY: active.trimEnd().slice(1) },
+      { ...base, AUTH_OPERATION_KEY_ID: "not allowed" }, { ...base, AUTH_OUTBOX_KEY: active },
+      { ...rotation, AUTH_OUTBOX_PREVIOUS_KEY: previous }, { ...rotation, AUTH_OPERATION_PREVIOUS_KEY: active },
+      { ...rotation, AUTH_OPERATION_PREVIOUS_KEY_ID: "a" }, { ...base, AUTH_OPERATION_PREVIOUS_KEY: previous },
+    ]) expect(() => operationKeys(invalid)).toThrow("Authentication service is not configured");
+  });
+
+  it("does not rely on the ignored MongoDB timeout option", () => {
+    const sources = readdirSync("server", { recursive: true, encoding: "utf8" })
+      .filter((name) => name.endsWith(".ts"));
+    expect(sources.length).toBeGreaterThan(0);
+    expect(sources.filter((name) => /\btimeoutMS\s*:/.test(readFileSync(join("server", name), "utf8")))).toEqual([]);
+  });
+
   it("buckets IP addresses in the actual Node ESM runtime", () => {
     const moduleUrl = new URL("../../server/auth/security.ts", import.meta.url).href;
     const script = `
@@ -109,7 +131,7 @@ integration("admin count transactions on an isolated local replica set", () => {
     if (!["127.0.0.1", "localhost"].includes(target.hostname) || target.username || target.password) {
       throw new Error("Auth integration tests require an unauthenticated loopback MongoDB replica set");
     }
-    client = new MongoClient(uri, { serverSelectionTimeoutMS: 3000 });
+    client = new MongoClient(uri, { serverSelectionTimeoutMS: appConfig.database.serverSelectionTimeoutMS, monitorCommands: true });
     await client.connect();
     db = client.db(`wct_auth_test_${randomBytes(6).toString("hex")}`);
     await createAuthIndexes(db);
@@ -125,6 +147,115 @@ integration("admin count transactions on an isolated local replica set", () => {
     const { users, control } = authCollections(db);
     await users.deleteMany({});
     await control.updateOne({ _id: "singleton" }, { $set: { activeCount: 0, bootstrapState: "uninitialized" } });
+  });
+
+  it("bounds pool checkout and recovers after the occupied socket is released", async () => {
+    const { waitQueueTimeoutMS, socketTimeoutMS } = appConfig.database;
+    const limited = new MongoClient(process.env.AUTH_TEST_MONGODB_URI!, {
+      maxPoolSize: 1, monitorCommands: true, waitQueueTimeoutMS, socketTimeoutMS,
+    });
+    const collection = limited.db(db.databaseName).collection("adminControl");
+    const waiting = new Promise<void>((resolve) => {
+      limited.on("commandStarted", (event) => { if (event.commandName === "getMore") resolve(); });
+    });
+    const stream = collection.watch([], { maxAwaitTimeMS: waitQueueTimeoutMS * 2 });
+    const read = stream.next().catch(() => null);
+    try {
+      await Promise.race([waiting, read.then(() => { throw new Error("Change stream ended before checkout"); })]);
+      await expect(collection.findOne({})).rejects.toMatchObject({ name: "MongoWaitQueueTimeoutError" });
+      await stream.close();
+      await read;
+      expect(await collection.countDocuments()).toBe(1);
+    } finally {
+      await stream.close();
+      await limited.close();
+    }
+  }, appConfig.database.socketTimeoutMS * 2);
+
+  it("uses the remaining budget for reads and writes and an independent commit limit", async () => {
+    const limits = new Map<string, number>();
+    const observe = (event: CommandStartedEvent) => {
+      if (event.command.autocommit === false) limits.set(event.commandName, event.command.maxTimeMS);
+    };
+    client.on("commandStarted", observe);
+    const session = client.startSession();
+    try {
+      const { control } = authCollections(db);
+      const result = await withDatabaseTransaction(session, async () => {
+        await control.findOne({ _id: "singleton" }, transactionOperation(session));
+        await control.updateOne({ _id: "singleton" }, { $inc: { tokenSerial: 1 } }, transactionOperation(session));
+        return 42;
+      });
+      expect(result).toBe(42);
+      for (const command of ["find", "update"]) {
+        expect(limits.get(command)).toBeGreaterThan(0);
+        expect(limits.get(command)).toBeLessThanOrEqual(appConfig.database.transactionBudgetMS);
+      }
+      expect(limits.get("commitTransaction")).toBe(appConfig.database.maxCommitTimeMS);
+      expect(transactionOperation(session)).not.toHaveProperty("maxTimeMS");
+    } finally {
+      client.off("commandStarted", observe);
+      await session.endSession();
+    }
+  });
+
+  it("rolls back a late callback before commit, including the last write", async () => {
+    const session = client.startSession();
+    const records = db.collection("deadlineChecks");
+    const id = new ObjectId();
+    const now = performance.now.bind(performance);
+    let elapsed = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + elapsed);
+    try {
+      await expect(withDatabaseTransaction(session, async () => {
+        await records.insertOne({ _id: id }, transactionOperation(session));
+        elapsed = appConfig.database.transactionBudgetMS;
+        expect(() => transactionOperation(session)).toThrow("budget exhausted");
+      })).rejects.toThrow("budget exhausted");
+    } finally {
+      clock.mockRestore();
+      await session.endSession();
+    }
+    expect(await records.countDocuments({ _id: id })).toBe(0);
+  });
+
+  it("retries an aborted callback with the original budget and commits just one effect", async () => {
+    const session = client.startSession();
+    const { control } = authCollections(db);
+    const before = (await control.findOne({ _id: "singleton" }))?.tokenSerial ?? 0;
+    let attempts = 0;
+    try {
+      await withDatabaseTransaction(session, async () => {
+        await control.updateOne({ _id: "singleton" }, { $inc: { tokenSerial: 1 } }, transactionOperation(session));
+        if (++attempts === 1) {
+          const error = new MongoServerError({ message: "Transient transaction failure" });
+          error.addErrorLabel("TransientTransactionError");
+          throw error;
+        }
+      });
+      expect(attempts).toBe(2);
+      expect((await control.findOne({ _id: "singleton" }))?.tokenSerial).toBe(before + 1);
+    } finally { await session.endSession(); }
+  });
+
+  it("does not start business work again when the retry budget has expired", async () => {
+    const session = client.startSession();
+    const now = performance.now.bind(performance);
+    let elapsed = 0, calls = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + elapsed);
+    try {
+      await expect(withDatabaseTransaction(session, async () => {
+        calls++;
+        elapsed = appConfig.database.transactionBudgetMS;
+        const error = new MongoServerError({ message: "Retry after deadline" });
+        error.addErrorLabel("TransientTransactionError");
+        throw error;
+      })).rejects.toThrow("budget exhausted");
+      expect(calls).toBe(1);
+    } finally {
+      clock.mockRestore();
+      await session.endSession();
+    }
   });
 
   function user(email: string, status: AdminUser["status"] = "active"): AdminUser {

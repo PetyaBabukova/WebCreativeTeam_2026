@@ -93,7 +93,9 @@ Rules:
 
 ## Claude review
 
-Use this only when Codex is the implementer. Run Claude in read-only plan mode and pass the review target through stdin. Always pass `--model claude-opus-5-5`; the default CLI model uses a long-context variant that this account cannot use (`429 · Usage credits are required for long context requests`). Reviews take 60–180 seconds, so use a shell timeout of at least 300 seconds. When Codex runs this command, request escalated execution (`sandbox_permissions: require_escalated`); inside the default Codex sandbox the Claude CLI can hang without network access.
+Use this only when Codex is the implementer. Run Claude in read-only plan mode and pass the review target through stdin. The owner selected Claude Opus 5.5 within the Pro subscription for all reviews. Always pass `--model claude-opus-5-5` explicitly. If it is unavailable within the included Pro limits, report that to the owner. Do not switch models or use extra paid credits without the owner's explicit approval.
+
+Reviews take 60–180 seconds, so use a shell timeout of at least 300 seconds. When Codex runs this command, request escalated execution (`sandbox_permissions: require_escalated`); inside the default Codex sandbox the Claude CLI can hang without network access.
 
 ```bash
 git diff | claude --model claude-opus-5-5 --permission-mode plan -p "Review this git diff for bugs, regressions, security issues, and missing tests. Give concise, actionable findings with file paths and line references where possible."

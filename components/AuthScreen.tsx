@@ -26,11 +26,25 @@ const words = {
   },
 } as const;
 
-async function api(path: string, body?: Record<string, unknown>, csrf?: string, signal?: AbortSignal) {
+const operations = appConfig.auth.operations;
+type Attempt = { path: string; target: string; actor?: string; key: string; context?: string; started: number };
+
+async function operationTime() {
+  const result = await fetch(`${appConfig.paths.authApi}/status`, { method: "HEAD", credentials: "same-origin", cache: "no-store" });
+  const time = result.headers.get(operations.timeHeader);
+  if (!result.ok || !time || !/^\d{10}$/.test(time)) throw new Error("Operation time unavailable");
+  return Number(time);
+}
+
+async function api(path: string, body?: Record<string, unknown>, csrf?: string, signal?: AbortSignal, attempt?: Attempt) {
   const response = await fetch(`${appConfig.paths.authApi}${path}`, {
     method: body ? "POST" : "GET", credentials: "same-origin", cache: "no-store",
     signal,
-    headers: body ? { "Content-Type": "application/json", ...(csrf ? { "x-csrf-token": csrf } : {}) } : undefined,
+    headers: body ? {
+      "Content-Type": "application/json", ...(csrf ? { "x-csrf-token": csrf } : {}),
+      ...(attempt ? { [operations.keyHeader]: attempt.key } : {}),
+      ...(attempt?.context ? { [operations.contextHeader]: attempt.context } : {}),
+    } : undefined,
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await response.json().catch(() => ({}));
@@ -65,11 +79,22 @@ export default function AuthScreen({ locale: initialLocale, view, base, returnTo
   const dialogRef = useRef<HTMLDialogElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const pendingActionRef = useRef<(() => Promise<void>) | null>(null);
+  const attemptRef = useRef<Attempt | null>(null);
+  const submitting = useRef(false);
+  const generation = useRef(0);
+  useEffect(() => () => {
+    generation.current++;
+    attemptRef.current = null;
+    pendingActionRef.current = null;
+  }, [user?.id, view]);
   const reauthActiveRef = useRef(false);
   const privateReadSequenceRef = useRef(0);
   const authRefreshGenerationRef = useRef(0);
   const checkPrivateSessionRef = useRef<() => void>(() => {});
   const privateHiddenRef = useRef(false);
+  // Changing the redirect language must not reset a pending status retry.
+  const redirectLocale = useRef(locale);
+  useEffect(() => { redirectLocale.current = locale; }, [locale]);
   const [reauthOpen, setReauthOpen] = useState(false);
   const [reauthError, setReauthError] = useState("");
   const [displayName, setDisplayName] = useState(user?.username ?? "");
@@ -133,14 +158,14 @@ export default function AuthScreen({ locale: initialLocale, view, base, returnTo
     const status = await api("/status");
     if (generation !== authRefreshGenerationRef.current) return "superseded";
     if (!status.response.ok) return "unavailable";
-    if (status.data.authenticated === false) { window.location.replace(loginUrl(locale)); return "invalid"; }
+    if (status.data.authenticated === false) { window.location.replace(loginUrl(redirectLocale.current)); return "invalid"; }
     if (status.data.authenticated !== true) return "unavailable";
     try {
       const csrf = await api("/csrf");
       if (generation === authRefreshGenerationRef.current && csrf.response.ok && typeof csrf.data.csrf === "string") csrfRef.current = csrf.data.csrf;
     } catch { /* A transient CSRF failure does not invalidate a verified page. */ }
     return generation === authRefreshGenerationRef.current ? "valid" : "superseded";
-  }, [locale]);
+  }, []);
 
   const loadPrivate = useCallback(async () => {
     if (reauthActiveRef.current || view !== "administrators" && view !== "profile") return;
@@ -235,10 +260,42 @@ export default function AuthScreen({ locale: initialLocale, view, base, returnTo
 
   function messageFor(status: number) { return status === 429 ? t.limited : status === 503 ? t.unavailable : t.error; }
 
-  async function sensitiveRequest(path: string, values: Record<string, unknown>, success: () => void, replay = false) {
-    const { response } = await api(path, values, csrfRef.current);
+  async function submitRequest(path: string, values: Record<string, unknown>, afterReauth = false, form?: HTMLFormElement) {
+    if (!Object.values<string>(operations.paths).includes(path)) return api(path, values, csrfRef.current);
+    const owner = generation.current;
+    const target = String(values.email ?? values.id ?? "").trim().toLowerCase();
+    const isPublic = path === operations.paths.login || path === operations.paths.forgot;
+    let attempt = attemptRef.current;
+    if (!attempt || attempt.path !== path || attempt.target !== target || attempt.actor !== user?.id) {
+      if (afterReauth) throw new Error("Pending operation changed");
+      attemptRef.current = null;
+      const id = crypto.randomUUID();
+      const started = await operationTime();
+      if (owner !== generation.current) throw new Error("Operation cancelled");
+      attempt = { path, target, actor: user?.id, key: `v1.${started}.${id}`, started,
+        ...(isPublic ? { context: crypto.randomUUID() } : {}) };
+      attemptRef.current = attempt;
+    } else {
+      const now = await operationTime();
+      if (owner !== generation.current || attemptRef.current !== attempt) throw new Error("Operation cancelled");
+      if (now >= attempt.started + operations.httpSeconds) {
+        attemptRef.current = null;
+        if (afterReauth) form?.reset();
+        throw new Error("Operation expired");
+      }
+    }
+    // Login is never replayed to obtain a lost cookie. Another explicit
+    // submission starts a fresh login, even following a network failure.
+    if (path === operations.paths.login) attemptRef.current = null;
+    const result = await api(path, values, csrfRef.current, undefined, attempt);
+    if (attemptRef.current === attempt && result.response.status < 500 && result.response.status !== 428) attemptRef.current = null;
+    return result;
+  }
+
+  async function sensitiveRequest(path: string, values: Record<string, unknown>, success: () => void, replay = false, form?: HTMLFormElement) {
+    const { response } = await submitRequest(path, values, replay, form);
     if (response.status === 428 && !replay) {
-      pendingActionRef.current = () => sensitiveRequest(path, values, success, true);
+      pendingActionRef.current = () => sensitiveRequest(path, values, success, true, form);
       reauthActiveRef.current = true;
       privateReadSequenceRef.current += 1;
       authRefreshGenerationRef.current += 1;
@@ -264,6 +321,11 @@ export default function AuthScreen({ locale: initialLocale, view, base, returnTo
       const { response, data } = await api("/reauth", { currentPassword }, csrfRef.current);
       if (response.status === 401 || response.status === 409 || response.status === 403 && data.error !== "Invalid password") await refreshAfterStaleSession();
       if (!response.ok || typeof data.csrf !== "string") { setReauthError(messageFor(response.status)); return; }
+      if (attemptRef.current && data.userId !== attemptRef.current.actor) {
+        cancelReauth();
+        setNotice(t.unavailable);
+        return;
+      }
       authRefreshGenerationRef.current += 1;
       csrfRef.current = data.csrf;
       reauthActiveRef.current = false;
@@ -279,6 +341,7 @@ export default function AuthScreen({ locale: initialLocale, view, base, returnTo
   }
 
   function cancelReauth() {
+    attemptRef.current = null;
     const input = dialogRef.current?.querySelector<HTMLInputElement>('input[name="currentPassword"]');
     if (input) input.value = "";
     pendingActionRef.current = null;
@@ -292,18 +355,19 @@ export default function AuthScreen({ locale: initialLocale, view, base, returnTo
 
   async function submit(event: FormEvent<HTMLFormElement>, path: string, extra: Record<string, unknown> = {}, success?: () => void) {
     event.preventDefault();
-    if (busy) return;
+    if (busy || submitting.current || reauthActiveRef.current) return;
     returnFocusRef.current = document.activeElement as HTMLElement;
     const form = event.currentTarget;
     const values = Object.fromEntries(new FormData(form).entries());
     if (values.confirmPassword !== undefined && values.confirmPassword !== (values.newPassword ?? values.password)) { setNotice(t.mismatch); return; }
+    submitting.current = true;
     setBusy(true); setNotice("");
     try {
       if (path === "/invite") {
-        await sensitiveRequest(path, { ...values, ...extra }, () => { form.reset(); setNotice(t.inviteSent, "success"); });
+        await sensitiveRequest(path, { ...values, ...extra }, () => { form.reset(); setNotice(t.inviteSent, "success"); }, false, form);
         return;
       }
-      const { response, data } = await api(path, { ...values, ...extra }, csrfRef.current);
+      const { response, data } = await submitRequest(path, { ...values, ...extra });
       if (!response.ok) { if (response.status === 401 || response.status === 403) await refreshAfterStaleSession(); setNotice(messageFor(response.status)); return; }
       if (path === "/username" && typeof data.username === "string") setDisplayName(data.username);
       if (path === "/password/change") await refreshAfterStaleSession();
@@ -311,12 +375,14 @@ export default function AuthScreen({ locale: initialLocale, view, base, returnTo
       if (success) success(); else setNotice(path === "/invite" ? t.inviteSent : t.done, path === "/invite" ? "success" : "error");
       if (isPrivate) void loadPrivate();
     } catch { setNotice(t.unavailable); }
-    finally { setBusy(false); }
+    finally { submitting.current = false; setBusy(false); }
   }
 
   async function action(path: string, body: Record<string, unknown>, confirm = false) {
+    if (busy || submitting.current || reauthActiveRef.current) return;
     returnFocusRef.current = document.activeElement as HTMLElement;
     if (confirm && !window.confirm(t.confirmAction)) return;
+    submitting.current = true;
     setBusy(true); setNotice("");
     try {
       await sensitiveRequest(path, body, () => {
@@ -324,10 +390,13 @@ export default function AuthScreen({ locale: initialLocale, view, base, returnTo
         if (path === "/sessions/revoke-all" || path === "/sessions/revoke" && body.id === "current" || path === "/administrators/disable" && body.id === user?.id) { authChannelRef.current?.postMessage("logout"); window.location.replace(loginUrl(locale)); }
       });
     } catch { setNotice(t.unavailable); }
-    finally { setBusy(false); }
+    finally { submitting.current = false; setBusy(false); }
   }
 
   async function logout() {
+    generation.current++;
+    attemptRef.current = null;
+    pendingActionRef.current = null;
     try {
       const status = await api("/status");
       if (!status.response.ok) { setNotice(t.unavailable); return; }

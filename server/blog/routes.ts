@@ -119,8 +119,8 @@ function safe(handler: (req: Request, res: Response) => Promise<void>) {
   return (req: Request, res: Response) => { void handler(req, res).catch((error: unknown) => {
     if (res.headersSent) return;
     if (error instanceof BlogError) {
-      if (error.status === 413) res.set("Connection", "close");
-      res.status(error.status).json({ error: error.message }); return;
+      if (error.status === 413 || error.status === 408 || !req.complete) res.set("Connection", "close");
+      res.status(error.status).json({ error: error.message, code: error.code }); return;
     }
     const info = storageErrorInfo(error);
     if (storageAccessFailure(info)) console.error("Blog storage access failed", { context: "Blog request failed", ...info });
@@ -136,48 +136,120 @@ async function admin(req: Request, res: Response, write = false) {
   }
   return verified;
 }
-function multipart(req: Request): Promise<{ input: Record<string, unknown>; files: Upload[] }> {
+// A failed upload must not keep the connection busy indefinitely while the response flushes.
+function drainUpload(req: Request) {
+  if (req.destroyed || req.readableEnded) return;
+  let remaining = appConfig.blog.uploadDrainBytes;
+  const timer = setTimeout(() => req.destroy(), appConfig.blog.uploadDrainMilliseconds);
+  function discard(chunk: Buffer) {
+    remaining -= chunk.length;
+    if (remaining <= 0) req.destroy();
+  }
+  req.once("close", () => { clearTimeout(timer); req.off("data", discard); });
+  req.on("data", discard);
+  req.resume();
+}
+
+function multipart(req: Request, started: number): Promise<{ input: Record<string, unknown>; files: Upload[] }> {
   return new Promise((resolve, reject) => {
-    if (!req.is("multipart/form-data")) { reject(new BlogError(415, "Multipart form required")); return; }
-    const input: Record<string, unknown> = {};
+    const limits = appConfig.blog;
+    const input: Record<string, unknown> = Object.create(null);
     const files: Upload[] = [];
-    let total = 0;
-    let failure: Error | undefined;
-    let parser: ReturnType<typeof Busboy>;
-    try { parser = Busboy({ headers: req.headers, limits: { fields: 10, files: appConfig.blog.maxImages, parts: appConfig.blog.maxImages + 10, fileSize: appConfig.blog.maxFileBytes, fieldSize: appConfig.blog.maxHtmlBytes, headerPairs: 30 } }); }
-    catch { reject(new BlogError(400, "Invalid multipart form")); return; }
-    function fail(message: string) {
-      if (failure) return;
-      failure = new BlogError(413, message);
-      req.unpipe(parser);
-      req.resume();
-      parser.destroy(failure);
+    let total = 0, received = 0;
+    let settled = false;
+    let parser: ReturnType<typeof Busboy> | undefined;
+    const remaining = limits.uploadReceiveMilliseconds - (performance.now() - started);
+    const deadline = setTimeout(timeout, Math.max(1, remaining));
+    const idle = setTimeout(timeout, limits.uploadIdleMilliseconds);
+
+    function detach() {
+      clearTimeout(deadline);
+      clearTimeout(idle);
+      req.off("data", read);
+      req.off("end", end);
+      req.off("close", closed);
+      parser?.off("drain", resume);
     }
+    function fail(error: BlogError) {
+      if (settled) return;
+      settled = true;
+      detach();
+      reject(error);
+      // Busboy still accesses its file stream synchronously after emitting limit.
+      // Keep error handlers installed while destroy propagates through the streams.
+      queueMicrotask(() => { parser?.destroy(error); drainUpload(req); });
+    }
+    function timeout() { fail(new BlogError(408, "Upload timed out", "upload_timeout")); }
+    function malformed() { fail(new BlogError(400, "Invalid multipart form")); }
+    function tooLarge() { fail(new BlogError(413, "Request too large", "request_too_large")); }
+    function closed() { if (!req.complete) fail(new BlogError(400, "Request aborted")); }
+    function resume() { if (!settled) req.resume(); }
+    function read(chunk: Buffer) {
+      received += chunk.length;
+      if (received > limits.maxRequestBytes) return tooLarge();
+      idle.refresh();
+      if (!parser!.write(chunk) && !settled) req.pause();
+    }
+    function end() {
+      clearTimeout(idle);
+      parser!.end();
+    }
+    function acceptBytes(size: number) {
+      total += size;
+      if (total > limits.maxTotalBytes) fail(new BlogError(413, "Form too large", "form_too_large"));
+      return !settled;
+    }
+
+    if (req.destroyed) return fail(new BlogError(400, "Request aborted"));
+    req.once("error", malformed);
+    req.once("close", closed);
+    if (remaining <= 0) return timeout();
+    if (!req.is("multipart/form-data")) return fail(new BlogError(415, "Multipart form required"));
+    if (Number(req.headers["content-length"]) > limits.maxRequestBytes) return tooLarge();
+    try {
+      // Sizes and parts emit at equality. Counts of fields and files emit on the next item.
+      parser = Busboy({ headers: req.headers, limits: {
+        fields: limits.maxFields, files: limits.maxImages, parts: limits.maxImages + limits.maxFields + 1,
+        fileSize: limits.maxFileBytes + 1, fieldSize: limits.maxHtmlBytes + 1, headerPairs: 30,
+      } });
+    } catch { return malformed(); }
+
     parser.on("field", (name, value, info) => {
-      if (info.nameTruncated || info.valueTruncated || Object.hasOwn(input, name)) fail("Invalid form fields");
-      total += Buffer.byteLength(value);
-      if (total > appConfig.blog.maxTotalBytes) fail("Form too large");
-      input[name] = value;
+      if (settled) return;
+      if (info.nameTruncated || Object.hasOwn(input, name)) return fail(new BlogError(413, "Invalid form fields", "invalid_fields"));
+      const size = Buffer.byteLength(value);
+      if (info.valueTruncated || size > limits.maxHtmlBytes) return fail(new BlogError(413, "Field too large", "field_too_large"));
+      if (acceptBytes(size)) input[name] = value;
     });
     parser.on("file", (name, stream) => {
+      stream.on("error", malformed);
+      if (settled) { stream.resume(); return; }
       const chunks: Buffer[] = [];
       let size = 0;
-      stream.on("error", (error) => reject(error instanceof BlogError ? error : new BlogError(400, "Invalid image upload")));
+      const oversized = () => fail(new BlogError(413, "Image too large", "file_too_large"));
+      stream.on("limit", oversized);
       stream.on("data", (chunk: Buffer) => {
-        size += chunk.length; total += chunk.length;
-        if (total > appConfig.blog.maxTotalBytes) fail("Form too large");
-        if (!failure) chunks.push(chunk);
+        if (settled) return;
+        size += chunk.length;
+        if (size > limits.maxFileBytes) return oversized();
+        if (acceptBytes(chunk.length)) chunks.push(chunk);
       });
-      stream.on("limit", () => fail("Image too large"));
-      stream.on("end", () => { if (!failure) files.push({ name, bytes: Buffer.concat(chunks, size) }); });
+      stream.on("end", () => { if (!settled) files.push({ name, bytes: Buffer.concat(chunks, size) }); });
     });
-    parser.on("fieldsLimit", () => fail("Too many fields"));
-    parser.on("filesLimit", () => fail("Too many images"));
-    parser.on("partsLimit", () => fail("Too many form parts"));
-    parser.on("error", (error) => reject(error instanceof BlogError ? error : new BlogError(400, "Invalid multipart form")));
-    req.on("close", () => { if (!req.complete) reject(new BlogError(400, "Request aborted")); });
-    parser.on("close", () => failure ? reject(failure) : resolve({ input, files }));
-    req.pipe(parser);
+    parser.on("fieldsLimit", () => fail(new BlogError(413, "Too many fields", "invalid_fields")));
+    parser.on("filesLimit", () => fail(new BlogError(413, "Too many images", "too_many_images")));
+    parser.on("partsLimit", () => fail(new BlogError(413, "Too many form parts", "invalid_fields")));
+    parser.on("error", malformed);
+    parser.on("drain", resume);
+    // Busboy delays finish until the final file stream has ended.
+    parser.once("finish", () => {
+      if (settled) return;
+      settled = true;
+      detach();
+      resolve({ input, files });
+    });
+    req.once("end", end);
+    req.on("data", read);
   });
 }
 
@@ -194,16 +266,18 @@ blogRouter.get("/admin/:id", safe(async (req, res) => {
   res.json({ article });
 }));
 blogRouter.post("/admin", safe(async (req, res) => {
+  const started = performance.now();
   const verified = await admin(req, res, true);
   if (!verified) return;
-  const { input, files } = await multipart(req);
+  const { input, files } = await multipart(req, started);
   const article = await createArticle(input, files, verified.user._id);
   res.status(201).json({ article });
 }));
 blogRouter.put("/admin/:id", safe(async (req, res) => {
+  const started = performance.now();
   const verified = await admin(req, res, true);
   if (!verified) return;
-  const { input, files } = await multipart(req);
+  const { input, files } = await multipart(req, started);
   const article = await updateArticle(String(req.params.id), input, files, verified.user._id);
   res.json({ article });
 }));

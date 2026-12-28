@@ -1,5 +1,48 @@
+import { appConfig } from "../../lib/config.ts";
 import { MongoClient, ObjectId, type ClientSession, type Db } from "mongodb";
-import { authDatabaseConfig } from "./config.ts";
+import { authDatabaseConfig, AuthConfigurationError, operationKeys } from "./config.ts";
+
+// The driver may re-enter the callback or retry commit on its own. Only the
+// application work shares this deadline. Keep the session alive until commit settles.
+const deadlines = new WeakMap<ClientSession, number>();
+
+function remainingTime(deadline: number) {
+  const ms = Math.floor(deadline - performance.now());
+  if (ms < 1) throw new Error("Database transaction budget exhausted");
+  return ms;
+}
+
+export function transactionOperation(session?: ClientSession) {
+  const deadline = session && deadlines.get(session);
+  return deadline === undefined ? { session } : { session, maxTimeMS: remainingTime(deadline) };
+}
+
+export async function withDatabaseTransaction<T>(session: ClientSession, work: () => Promise<T>): Promise<T> {
+  const { transactionBudgetMS, maxCommitTimeMS } = appConfig.database;
+  const deadline = performance.now() + transactionBudgetMS;
+  let stage: "callback" | "commit" = "callback";
+  const timer = setTimeout(() => {
+    console.warn("Database transaction exceeded application budget", { stage, transactionBudgetMS });
+  }, transactionBudgetMS);
+  timer.unref();
+  deadlines.set(session, deadline);
+  try {
+    return await session.withTransaction(async () => {
+      stage = "callback";
+      remainingTime(deadline);
+      const result = await work();
+      remainingTime(deadline);
+      stage = "commit";
+      return result;
+    }, {
+      readConcern: { level: "snapshot" }, writeConcern: { w: "majority" },
+      readPreference: "primary", maxCommitTimeMS,
+    });
+  } finally {
+    clearTimeout(timer);
+    deadlines.delete(session);
+  }
+}
 
 export type AdminStatus = "active" | "disabled";
 export type BootstrapState = "uninitialized" | "pending" | "consumed";
@@ -58,21 +101,39 @@ export type AdminControl = {
   activeCount: number;
   tokenSerial?: number;
   blogMigrationClosed?: boolean;
+  operations?: { version: 1; active: string; secondary?: string; previousActive?: string; rotatedAt: Date; revision: number };
 };
 
-export type AuthOutbox = {
+export type AuthOperation = {
+  _id: string;
+  keyId: string;
+  fingerprint: string;
+  createdAt: Date;
+  validUntil: Date;
+  expiresAt: Date;
+};
+
+export type MailDelivery = {
   _id: ObjectId;
-  kind: string;
-  recipientHash: string;
   encryptedPayload: string;
   keyId: string;
-  tokenId?: string;
-  status: "pending" | "leased" | "failed" | "sent";
+  status: "pending" | "leased" | "sending" | "uncertain" | "refused" | "failed" | "sent";
+  deliveryVersion?: 2;
+  attemptId?: ObjectId;
+  startedAt?: Date;
+  uncertainAt?: Date;
   attempts: number;
   availableAt: Date;
   expiresAt: Date;
   leaseUntil?: Date;
   leaseId?: string;
+};
+
+export type AuthOutbox = MailDelivery & {
+  kind: "auth";
+  recipientHash: string;
+  noticeUserId?: ObjectId;
+  tokenId?: string;
   createdAt: Date;
 };
 
@@ -83,7 +144,10 @@ export type AuthAudit = {
   expiresAt: Date;
   actorId?: ObjectId;
   targetId?: ObjectId;
-  outcome: "success" | "failure";
+  outcome: "success" | "failure" | "unknown";
+  mailDecision?: "accepted" | "rejected";
+  decidedAt?: Date;
+  evidenceHash?: string;
   ipPrefix?: string;
 };
 
@@ -104,6 +168,7 @@ export function authCollections(db: Db) {
     outbox: db.collection<AuthOutbox>("authOutbox"),
     audit: db.collection<AuthAudit>("authAudit"),
     limits: db.collection<AuthRateLimit>("authRateLimits"),
+    operations: db.collection<AuthOperation>("authOperations"),
   };
 }
 
@@ -113,7 +178,11 @@ const shared = globalThis as typeof globalThis & { __wctAuthConnection?: Promise
 export async function authConnection(): Promise<AuthConnection> {
   if (!shared.__wctAuthConnection) {
     const { uri, databaseName, tlsRequired } = authDatabaseConfig();
-    const client = new MongoClient(uri, { serverSelectionTimeoutMS: 4000, appName: "wct-admin", ...(tlsRequired ? { tls: true, tlsAllowInvalidCertificates: false, tlsAllowInvalidHostnames: false } : {}) });
+    const { serverSelectionTimeoutMS, connectTimeoutMS, waitQueueTimeoutMS, socketTimeoutMS } = appConfig.database;
+    const client = new MongoClient(uri, {
+      appName: "wct-admin", serverSelectionTimeoutMS, connectTimeoutMS, waitQueueTimeoutMS, socketTimeoutMS,
+      ...(tlsRequired ? { tls: true, tlsAllowInvalidCertificates: false, tlsAllowInvalidHostnames: false } : {}),
+    });
     shared.__wctAuthConnection = client.connect().then(() => ({ client, db: client.db(databaseName) })).catch(async (error: unknown) => {
       shared.__wctAuthConnection = undefined;
       await client.close().catch(() => {});
@@ -149,8 +218,65 @@ export async function ensureAdminControl(db: Db, session?: ClientSession) {
   await control.updateOne(
     { _id: "singleton" },
     { $setOnInsert: { schemaId: "wct-auth-v1", bootstrapState: "uninitialized", activeCount: 0 } },
-    { upsert: true, session },
+    { upsert: true, ...transactionOperation(session) },
   );
+}
+
+const checkedOperationIndexes = new WeakMap<Db, number>();
+
+async function checkOperationStorage(db: Db, ids: string[], revision?: number) {
+  const { operations } = authCollections(db);
+  if (revision === undefined || checkedOperationIndexes.get(db) !== revision) {
+    const indexes = await operations.listIndexes().toArray();
+    if (!indexes.some((i) => i.name === "_id_" && i.key._id === 1)
+      || !indexes.some((i) => Object.keys(i.key).join(",") === "keyId,expiresAt" && i.key.keyId === 1 && i.key.expiresAt === 1 && !i.partialFilterExpression)
+      || !indexes.some((i) => i.key.expiresAt === 1 && Object.keys(i.key).length === 1 && i.expireAfterSeconds === 0 && !i.partialFilterExpression)) {
+      throw new AuthConfigurationError();
+    }
+    if (revision !== undefined) checkedOperationIndexes.set(db, revision);
+  }
+  if (await operations.findOne({ expiresAt: { $gt: new Date() }, keyId: { $nin: ids } },
+    { projection: { _id: 1 }, hint: { keyId: 1, expiresAt: 1 } })) {
+    throw new AuthConfigurationError();
+  }
+}
+
+// Only the explicit operator prepare command owns the new schema and key rollout.
+export async function prepareOperations(db: Db) {
+  const ids = operationKeys().map(({ id }) => id);
+  const [active, secondary] = ids;
+  const { control, operations } = authCollections(db);
+  const marker = await control.findOne({ _id: "singleton", schemaId: "wct-auth-v1" });
+  if (!marker) throw new AuthConfigurationError();
+  const old = marker.operations;
+  const now = new Date();
+  const changing = old && active !== old.active;
+  const recent = old && now.getTime() - old.rotatedAt.getTime() < appConfig.auth.operations.retentionSeconds * 1000;
+  if (old && (old.version !== 1 || changing && (old.secondary !== active || secondary !== old.active)
+    || recent && old.secondary && !ids.includes(old.secondary))) throw new AuthConfigurationError();
+  await operations.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+  await operations.createIndex({ keyId: 1, expiresAt: 1 });
+  await checkOperationStorage(db, ids);
+  const previousActive = changing ? old.active : old?.previousActive;
+  const result = await control.updateOne({
+    _id: "singleton", schemaId: "wct-auth-v1",
+    "operations.revision": old ? old.revision : { $exists: false },
+  }, { $set: { operations: {
+    version: 1, active, ...(secondary ? { secondary } : {}), ...(previousActive ? { previousActive } : {}),
+    rotatedAt: changing || !old ? now : old.rotatedAt, revision: (old?.revision ?? 0) + 1,
+  } } }, { writeConcern: { w: "majority" } });
+  if (result.modifiedCount !== 1) throw new AuthConfigurationError();
+}
+
+export async function operationReadiness(db: Db) {
+  const keys = operationKeys();
+  const ids = keys.map(({ id }) => id);
+  const marker = (await authCollections(db).control.findOne({ _id: "singleton", schemaId: "wct-auth-v1" },
+    { projection: { operations: 1 }, readConcern: { level: "majority" } }))?.operations;
+  if (!marker || marker.version !== 1 || !ids.includes(marker.active) || marker.secondary && !ids.includes(marker.secondary)
+    || ![marker.active, marker.secondary].includes(ids[0])) throw new AuthConfigurationError();
+  await checkOperationStorage(db, ids, marker.revision);
+  return keys;
 }
 
 export async function assertAdminCount(connection: AuthConnection) {
@@ -158,12 +284,12 @@ export async function assertAdminCount(connection: AuthConnection) {
   const { control, users } = authCollections(db);
   const session = client.startSession();
   try {
-    return await session.withTransaction(async () => {
-      const record = await control.findOne({ _id: "singleton" }, { session });
-      const actual = await users.countDocuments({ status: "active" }, { session });
+    return await withDatabaseTransaction(session, async () => {
+      const record = await control.findOne({ _id: "singleton" }, transactionOperation(session));
+      const actual = await users.countDocuments({ status: "active" }, transactionOperation(session));
       if (!record || record.schemaId !== "wct-auth-v1" || record.activeCount !== actual) throw new AdminTransitionError("Administrator count mismatch");
       return actual;
-    }, { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" }, readPreference: "primary", timeoutMS: 10_000 });
+    });
   } finally {
     await session.endSession();
   }
@@ -188,31 +314,32 @@ export async function transitionAdminStatus(
   const { control, users, tokens, outbox, sessions } = authCollections(db);
   const session = client.startSession();
   try {
-    await session.withTransaction(async () => {
-        const snapshot = await control.findOne({ _id: "singleton" }, { session });
-        const actual = await users.countDocuments({ status: "active" }, { session });
+    await withDatabaseTransaction(session, async () => {
+        const snapshot = await control.findOne({ _id: "singleton" }, transactionOperation(session));
+        const actual = await users.countDocuments({ status: "active" }, transactionOperation(session));
         if (!snapshot || snapshot.schemaId !== "wct-auth-v1" || snapshot.activeCount !== actual) throw new AdminTransitionError("Administrator count mismatch");
         if (actor) {
           if (assertActorSession) await assertActorSession(session);
-          const checked = await users.updateOne({ _id: actor._id, status: "active", authGeneration: actor.authGeneration }, { $inc: { authorizationSerial: 1 } }, { session });
+          const checked = await users.updateOne({ _id: actor._id, status: "active", authGeneration: actor.authGeneration }, { $inc: { authorizationSerial: 1 } }, transactionOperation(session));
           if (checked.modifiedCount !== 1) throw new AdminTransitionError("Acting administrator unavailable");
         }
-        const user = await users.updateOne({ _id: userId, status: from }, { $set: { status: to, updatedAt: new Date() }, $inc: { authGeneration: 1 } }, { session });
+        const user = await users.updateOne({ _id: userId, status: from }, { $set: { status: to, updatedAt: new Date() }, $inc: { authGeneration: 1 } }, transactionOperation(session));
         if (user.modifiedCount !== 1) throw new AdminTransitionError("Administrator status changed");
         const controlResult = await control.updateOne(
           delta < 0 ? { _id: "singleton", activeCount: { $gt: 1 } } : { _id: "singleton" },
           { $inc: { activeCount: delta } },
-          { session },
+          transactionOperation(session),
         );
         if (controlResult.modifiedCount !== 1) throw new AdminTransitionError("Cannot remove the final administrator");
         if (to === "disabled") {
-          const stale = await tokens.find({ $or: [{ userId }, { kind: "invitation", createdBy: userId }] }, { session, projection: { _id: 1 } }).toArray();
-          await tokens.deleteMany({ $or: [{ userId }, { kind: "invitation", createdBy: userId }] }, { session });
-          if (stale.length) await outbox.deleteMany({ tokenId: { $in: stale.map((item) => item._id) } }, { session });
-          await sessions.deleteMany({ userId }, { session });
+          const stale = await tokens.find({ $or: [{ userId }, { kind: "invitation", createdBy: userId }] }, { ...transactionOperation(session), projection: { _id: 1 } }).toArray();
+          await tokens.deleteMany({ $or: [{ userId }, { kind: "invitation", createdBy: userId }] }, transactionOperation(session));
+          if (stale.length) await outbox.deleteMany({ tokenId: { $in: stale.map((item) => item._id) } }, transactionOperation(session));
+          await outbox.deleteMany({ noticeUserId: userId }, transactionOperation(session));
+          await sessions.deleteMany({ userId }, transactionOperation(session));
         }
         if (onTransition) await onTransition(session);
-    }, { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" }, readPreference: "primary", timeoutMS: 10_000 });
+    });
   } finally {
     await session.endSession();
   }
